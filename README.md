@@ -277,11 +277,18 @@ capability.
 | `HOST` / `PORT` | `127.0.0.1` / `8000` | Bind address. Loopback by default — this process holds every provider key and terminates no TLS, so set `HOST=0.0.0.0` only behind a reverse proxy |
 | `DATA_DIR` | `data` | Where the config store and history live |
 | `TRUST_PROXY` | `false` | Trust `X-Forwarded-Proto`; marks the session cookie `Secure` |
+| `DRAIN_TIMEOUT_SECS` | `30` | Max seconds to drain in-flight requests and waiting requests after SIGTERM/SIGINT before exiting anyway |
 
 Everything else is managed in Settings and applies live. Until setup completes
 the data plane is closed and browsers are sent to the wizard.
 
 ## Operations
+
+On `SIGTERM` or `SIGINT` the proxy stops accepting new connections and drains
+open requests and queued admission waiters for at most `DRAIN_TIMEOUT_SECS`
+seconds (default 30) before exiting anyway. It logs when the drain starts and
+whether it completed or timed out, including the live in-flight and waiting
+counts.
 
 ### Monitoring
 

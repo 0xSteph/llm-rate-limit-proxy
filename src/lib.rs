@@ -13,6 +13,7 @@ pub mod settings;
 pub mod setup;
 
 use std::collections::HashMap;
+use std::future::IntoFuture;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -249,6 +250,90 @@ async fn shutdown_signal() {
     }
 }
 
+/// Default drain budget after SIGTERM/SIGINT: enough for a normal generation to
+/// finish, bounded so a stuck request or queued waiter cannot hold the process
+/// open forever.
+const DRAIN_TIMEOUT_SECS: u64 = 30;
+
+/// Parse `DRAIN_TIMEOUT_SECS`, falling back to the default on a missing or
+/// unparseable value so a typo can never prevent the proxy from shutting down.
+fn parse_drain_timeout(raw: &str) -> Duration {
+    Duration::from_secs(raw.trim().parse::<u64>().unwrap_or(DRAIN_TIMEOUT_SECS))
+}
+
+fn drain_timeout() -> Duration {
+    parse_drain_timeout(&env_or(
+        "DRAIN_TIMEOUT_SECS",
+        &DRAIN_TIMEOUT_SECS.to_string(),
+    ))
+}
+
+/// How the server stopped during shutdown: a clean drain or the bounded drain
+/// timeout expiring while a request or waiter was still open.
+#[derive(Debug, PartialEq, Eq)]
+enum DrainOutcome {
+    Completed,
+    TimedOut,
+    ExitedBeforeSignal,
+}
+
+/// Run `server` until `signal` resolves, then let it drain for at most
+/// `timeout`. Logs the drain start and its outcome with the live in-flight and
+/// waiting counts. On timeout this returns `Ok(DrainOutcome::TimedOut)` so the
+/// caller can exit instead of waiting forever on a stuck request.
+async fn serve_with_bounded_drain<S, E, Sig, T>(
+    server: S,
+    signal: Sig,
+    timeout: Duration,
+    trigger_shutdown: T,
+    inflight: &Arc<AtomicUsize>,
+    waiters: &Arc<AtomicUsize>,
+) -> Result<DrainOutcome, E>
+where
+    S: std::future::Future<Output = Result<(), E>>,
+    Sig: std::future::Future<Output = ()>,
+    T: FnOnce(),
+{
+    tokio::pin!(server);
+    tokio::pin!(signal);
+    tokio::select! {
+        res = &mut server => {
+            res?;
+            return Ok(DrainOutcome::ExitedBeforeSignal);
+        }
+        _ = &mut signal => {}
+    }
+
+    println!(
+        "drain starting: waiting up to {}s with {} in flight, {} waiting",
+        timeout.as_secs(),
+        inflight.load(Ordering::Relaxed),
+        waiters.load(Ordering::Relaxed),
+    );
+    trigger_shutdown();
+
+    match tokio::time::timeout(timeout, &mut server).await {
+        Ok(res) => {
+            res?;
+            println!(
+                "drain completed with {} in flight, {} waiting",
+                inflight.load(Ordering::Relaxed),
+                waiters.load(Ordering::Relaxed),
+            );
+            Ok(DrainOutcome::Completed)
+        }
+        Err(_) => {
+            println!(
+                "drain timeout expired after {}s with {} in flight / {} waiting; exiting anyway",
+                timeout.as_secs(),
+                inflight.load(Ordering::Relaxed),
+                waiters.load(Ordering::Relaxed),
+            );
+            Ok(DrainOutcome::TimedOut)
+        }
+    }
+}
+
 /// `llm-rate-limit-proxy --health`: probe our own /health endpoint and exit 0/1. Exists because
 /// the scratch container image has no shell or curl for HEALTHCHECK.
 fn health_probe() -> ! {
@@ -405,6 +490,9 @@ pub async fn run() {
             auth::require_session,
         ));
 
+    let drain_inflight = state.inflight.clone();
+    let drain_waiters = state.waiters.clone();
+
     // Scrapeable with either a session or operator credentials, and answering
     // 401 rather than redirecting, because Prometheus cannot use a login page.
     let observability = Router::new()
@@ -446,11 +534,88 @@ pub async fn run() {
         "llm-rate-limit-proxy v{} listening on {addr}",
         env!("CARGO_PKG_VERSION")
     );
-    axum::serve(
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
+    .with_graceful_shutdown(async move {
+        let _ = shutdown_rx.await;
+    })
+    .into_future();
+    serve_with_bounded_drain(
+        server,
+        shutdown_signal(),
+        drain_timeout(),
+        move || {
+            let _ = shutdown_tx.send(());
+        },
+        &drain_inflight,
+        &drain_waiters,
+    )
     .await
     .expect("server");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    /// The graceful drain must let an ordinary in-flight request finish, yet a
+    /// request that never completes cannot keep the process alive past the
+    /// configured drain timeout.
+    #[tokio::test]
+    async fn drain_waits_for_a_request_but_is_bounded() {
+        let inflight = Arc::new(AtomicUsize::new(1));
+        let waiters = Arc::new(AtomicUsize::new(0));
+
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = async move {
+            let _ = release_rx.await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            Ok::<(), ()>(())
+        };
+        let started = Instant::now();
+        let outcome = serve_with_bounded_drain(
+            server,
+            async {},
+            Duration::from_millis(500),
+            move || {
+                let _ = release_tx.send(());
+            },
+            &inflight,
+            &waiters,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, DrainOutcome::Completed);
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "an ordinary in-flight request must finish inside the drain budget"
+        );
+
+        let stuck = std::future::pending::<Result<(), ()>>();
+        let started = Instant::now();
+        let outcome = serve_with_bounded_drain(
+            stuck,
+            async {},
+            Duration::from_millis(100),
+            || {},
+            &inflight,
+            &waiters,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, DrainOutcome::TimedOut);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(100),
+            "the drain must wait up to its timeout, took {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "a stuck request must not hold the drain open forever, took {elapsed:?}"
+        );
+    }
 }
