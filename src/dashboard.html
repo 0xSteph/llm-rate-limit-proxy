@@ -336,6 +336,8 @@
         A provider caps how many requests may run at once on a model. That cap is
         shared across every key, so adding keys does not raise it and failing over
         cannot relieve it. Requests waiting here never consume rate budget.
+        Models with a configured <code>model_max_inflight</code> cap are listed
+        here even when the adaptive governor has not indicted them.
       </div>
     </div>
   </div>
@@ -444,6 +446,20 @@
         <label>history (days) <input name="history_days" type="number" min="0" size="5" id="lim-hist"></label>
         <button type="submit">save limits</button>
       </form>
+      <div class="muted" style="font-size:11px;margin-top:6px">
+        Per-model concurrency caps use the same endpoint: send
+        <code>model_max_inflight</code> as a map of model to concurrent requests,
+        e.g. <code>{"glm5.3-flash": 7}</code>. Each value is a ceiling: it is the
+        whole cap while the adaptive governor is ungoverned, and once adaptive
+        pressure engages the effective cap is the smaller of the two;
+        <code>0</code> is refused with
+        <code>model_max_inflight must be at least 1</code>, leaving stored limits
+        unchanged. Requests past max in-flight wait for a free slot instead of
+        shedding at once, bounded by their request deadline and heartbeating
+        streams while they wait; past <code>MAX_WAITERS</code> (64) waiting
+        requests, further arrivals are refused immediately with
+        <code>overloaded</code> before the body is parsed.
+      </div>
     </div>
   </div>
 

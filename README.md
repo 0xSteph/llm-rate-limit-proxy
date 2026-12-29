@@ -103,6 +103,32 @@ conversations rather than remapping all of them.
 next request doesn't rediscover the same wall — it goes to another key, or
 another provider entirely.
 
+**Per-model concurrency caps are configurable.** `POST /api/settings/limits`
+takes `model_max_inflight`, a map of model name to the number of upstream
+requests allowed in flight at once (for example
+`{"qwen4-35b-a3b": 5, "glm5.3-flash": 7}`). A named model is gated to that
+number independently of the adaptive governor, and the configured value is a
+ceiling: while the adaptive governor is ungoverned the cap is exactly the
+configured number, and once the adaptive governor has indicted the model the
+effective cap is the smaller of the adaptive limit and the configured value, so
+adaptive pressure may still cut below it and growth never climbs past it. A
+value of `0` is refused with HTTP 400 and `model_max_inflight must be at least
+1`, and the rejected update leaves the stored settings unchanged. Every
+statically capped model is listed by `/api/pressure` with its `limit` and
+`inflight`, even while idle and before the governor has seen any rebuff.
+
+**A full global cap makes a request wait instead of failing.** When
+`max_inflight` requests are already running, a new request polls for a freed
+slot at a bounded interval (250 ms) instead of being shed immediately. Waiting
+is bounded by the request's `X-Llm-Rate-Limit-Proxy-Deadline-Ms`: a buffered
+request whose deadline passes first still sheds with HTTP 503, code `overloaded`
+and `Retry-After`, while a streaming request that already committed its stream
+reports the same `overloaded` code as an SSE error frame. A streaming request
+waiting for a slot keeps its client alive with SSE heartbeats, and a request
+whose client disappears stops waiting. At most `MAX_WAITERS` (64) requests may
+wait for a global slot at once; beyond that a flood is turned away immediately
+with the same `overloaded` response, before the body is parsed.
+
 To be explicit about what this is not: it does not raise anyone's rate limit and
 is not a way around anyone's terms of service. Each key is held to its own
 limit, slightly under it in fact. Throughput is unchanged. What changes is that
@@ -122,9 +148,12 @@ the limit stops being *your* problem and becomes the proxy's.
 - A model-pressure governor for provider-side concurrency caps that key failover
   cannot relieve. Detection is behavioral — the same model rebuffed on two
   different keys within seconds — so it needs no knowledge of any provider's
-  error wording
+  error wording. Static per-model caps (`model_max_inflight`) hold a model to a
+  configured concurrency ceiling whatever the governor observes; once the
+  adaptive governor engages, the effective cap is the smaller of the two
 - Optional absolute request deadlines via `X-Llm-Rate-Limit-Proxy-Deadline-Ms`
-- Bounded concurrency with load shedding
+- Bounded concurrency that waits for a slot instead of shedding, bounded by the
+  request deadline and `MAX_WAITERS` (64) waiters so a flood still sheds fast
 
 **Multi-provider**
 
@@ -141,8 +170,9 @@ the limit stops being *your* problem and becomes the proxy's.
   keys, virtual models, operator accounts, and limits
 - Content-blind metrics (counts, sizes, latencies — never message content),
   persisted snapshots for range views, and a dashboard
-- `/api/pressure` reports models held back by provider-side limits, so a stalled
-  agent is never mistaken for an idle proxy
+- `/api/pressure` reports models held back by provider-side limits, including
+  every model with a configured `model_max_inflight` cap, so a stalled agent is
+  never mistaken for an idle proxy
 
 </details>
 

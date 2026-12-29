@@ -44,6 +44,8 @@ pub struct AppState {
     pub provider_window: Duration,
     /// Requests currently in flight, bounded by `settings.max_inflight`.
     pub inflight: Arc<AtomicUsize>,
+    /// Requests waiting for a global `max_inflight` slot, bounded by `MAX_WAITERS`.
+    pub waiters: Arc<AtomicUsize>,
     /// Per-model concurrency gate for provider-side pressure that key failover
     /// cannot relieve.
     pub governor: Arc<governor::Governor>,
@@ -321,6 +323,11 @@ pub async fn run() {
         .build()
         .expect("build HTTP client");
 
+    // Static per-model caps live in the store; the governor enforces them, so
+    // they have to be loaded into it before any request can arrive.
+    let governor = Arc::new(governor::Governor::default());
+    governor.set_static_caps(&stored.settings.model_max_inflight);
+
     let state = Arc::new(AppState {
         store: Mutex::new(stored),
         data_dir,
@@ -329,7 +336,8 @@ pub async fn run() {
         started: unix_now(),
         dispatch: dispatch::Dispatcher::new(pool.clone()),
         inflight: Arc::new(AtomicUsize::new(0)),
-        governor: Arc::new(governor::Governor::default()),
+        waiters: Arc::new(AtomicUsize::new(0)),
+        governor,
         catalog: Arc::new(models::Catalog::new(Duration::from_secs(models_ttl))),
         context_limits: models::Limits::default(),
         ledger: ledger.clone(),

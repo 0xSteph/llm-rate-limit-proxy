@@ -6,6 +6,7 @@
 //! the carryover would hand every key a fresh rate window on save, and a save is
 //! exactly what someone does while they are at capacity and adding keys.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::extract::State;
@@ -535,6 +536,9 @@ pub async fn users(State(state): State<Arc<AppState>>, Json(action): Json<UserAc
 #[derive(Deserialize)]
 pub struct LimitsReq {
     pub max_inflight: Option<usize>,
+    /// Static per-model concurrency caps. Omitted leaves the stored map alone;
+    /// present replaces it, so a model left out loses its cap.
+    pub model_max_inflight: Option<HashMap<String, usize>>,
     pub models_ttl_secs: Option<u64>,
     pub history_days: Option<u32>,
     /// Source addresses permitted to reach the proxy. Empty allows everyone.
@@ -543,11 +547,14 @@ pub struct LimitsReq {
 
 /// Update operational limits.
 ///
-/// All three take effect immediately, by three different routes: `max_inflight`
-/// is read from the store on each request, while the catalog TTL and history
-/// retention are pushed into the components that own them. The comment here
-/// used to claim the first mechanism covered all of them, which was wrong for
-/// two of the three.
+/// Each setting takes effect immediately, by whichever route its owner reads:
+/// `max_inflight` is read from the store on each request, `model_max_inflight`
+/// is pushed into the governor and read there, while the catalog TTL and
+/// history retention are pushed into the components that own them.
+///
+/// Every field is validated before any of them is applied: a request rejected
+/// halfway would answer 400 while leaving part of the update in the stored
+/// settings, which is worse than refusing all of it.
 pub async fn limits(State(state): State<Arc<AppState>>, Json(req): Json<LimitsReq>) -> Response {
     let snapshot = {
         let mut store = state.store.lock().unwrap();
@@ -555,7 +562,31 @@ pub async fn limits(State(state): State<Arc<AppState>>, Json(req): Json<LimitsRe
             if v == 0 {
                 return bad_request("max_inflight must be at least 1");
             }
+        }
+        if let Some(caps) = &req.model_max_inflight {
+            if caps.values().any(|&v| v == 0) {
+                return bad_request("model_max_inflight must be at least 1");
+            }
+        }
+        if let Some(list) = &req.allow_from {
+            // Reject a rule that cannot be parsed rather than dropping it. A
+            // silently discarded entry leaves the operator believing they are
+            // filtered when they are not, which is worse than an error.
+            for r in list {
+                if crate::net::parse_rule(r).is_none() {
+                    return bad_request(&format!("'{r}' is not an address or CIDR block"));
+                }
+            }
+        }
+
+        if let Some(v) = req.max_inflight {
             store.settings.max_inflight = v;
+        }
+        if let Some(caps) = req.model_max_inflight {
+            // The governor holds the caps it enforces, so push them in alongside
+            // the store field; both change together on an accepted save.
+            state.governor.set_static_caps(&caps);
+            store.settings.model_max_inflight = caps;
         }
         if let Some(v) = req.models_ttl_secs {
             store.settings.models_ttl_secs = v;
@@ -566,14 +597,6 @@ pub async fn limits(State(state): State<Arc<AppState>>, Json(req): Json<LimitsRe
             state.history.set_retention_days(v);
         }
         if let Some(list) = req.allow_from {
-            // Reject a rule that cannot be parsed rather than dropping it. A
-            // silently discarded entry leaves the operator believing they are
-            // filtered when they are not, which is worse than an error.
-            for r in &list {
-                if crate::net::parse_rule(r).is_none() {
-                    return bad_request(&format!("'{r}' is not an address or CIDR block"));
-                }
-            }
             store.settings.allow_from = list;
         }
         store.clone()

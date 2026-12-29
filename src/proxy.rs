@@ -170,6 +170,94 @@ pub fn try_admit(counter: &Arc<AtomicUsize>, max: usize) -> Option<InflightGuard
     Some(InflightGuard(counter.clone()))
 }
 
+/// How often a request waiting for a global `max_inflight` slot re-checks for a
+/// free one. Bounded at 250 ms: short enough that a freed slot is reused promptly
+/// and a streaming heartbeat stays responsive, long enough not to spin.
+const ADMIT_POLL: Duration = Duration::from_millis(250);
+
+/// How many requests may wait for a global slot at once. Beyond this a flood is
+/// shed immediately, before the body is parsed, rather than piling up waiters
+/// whose bodies still have to be walked.
+pub const MAX_WAITERS: usize = 64;
+
+/// Holds one place in `waiters` for as long as a request waits for a global slot,
+/// releasing it on drop so a deadline, a client that disappeared, or a completed
+/// request cannot leak a waiter place.
+struct WaiterGuard(Arc<AtomicUsize>);
+
+impl Drop for WaiterGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Claim a place in the queue of requests waiting for a global slot, or `None`
+/// when `MAX_WAITERS` are already waiting. The count is claimed before the cap
+/// is checked and handed back on refusal, matching `try_admit`.
+fn reserve_waiter(waiters: &Arc<AtomicUsize>) -> Option<WaiterGuard> {
+    let before = waiters.fetch_add(1, Ordering::Relaxed);
+    if before >= MAX_WAITERS {
+        waiters.fetch_sub(1, Ordering::Relaxed);
+        return None;
+    }
+    Some(WaiterGuard(waiters.clone()))
+}
+
+/// A request's global-slot state: either already admitted, or holding a waiter
+/// place while it waits for a full cap to free a slot.
+enum Admission {
+    Admitted(InflightGuard),
+    Waiting {
+        waiter: WaiterGuard,
+        max_inflight: usize,
+    },
+}
+
+/// Wait for a global `max_inflight` slot, polling at `ADMIT_POLL` until one
+/// frees, the deadline would pass, or `beat` says the client is gone. `None`
+/// means the wait failed and the caller sheds as overloaded.
+async fn wait_for_a_slot(
+    inflight: &Arc<AtomicUsize>,
+    max_inflight: usize,
+    deadline: Option<Instant>,
+    mut beat: impl FnMut() -> bool,
+) -> Option<InflightGuard> {
+    loop {
+        if let Some(guard) = try_admit(inflight, max_inflight) {
+            return Some(guard);
+        }
+        if deadline.is_some_and(|d| Instant::now() + ADMIT_POLL >= d) {
+            return None;
+        }
+        tokio::time::sleep(ADMIT_POLL).await;
+        if !beat() {
+            return None;
+        }
+    }
+}
+
+/// Resolve an `Admission` into a held slot, waiting when it was queued. The
+/// waiter place is held for the wait and handed back as soon as the slot is
+/// taken or the wait fails.
+async fn acquire_global_slot(
+    state: &Arc<AppState>,
+    admission: Admission,
+    deadline: Option<Instant>,
+    beat: impl FnMut() -> bool,
+) -> Option<InflightGuard> {
+    match admission {
+        Admission::Admitted(guard) => Some(guard),
+        Admission::Waiting {
+            waiter,
+            max_inflight,
+        } => {
+            let acquired = wait_for_a_slot(&state.inflight, max_inflight, deadline, beat).await;
+            drop(waiter);
+            acquired
+        }
+    }
+}
+
 /// How often a request blocked by model pressure re-checks for a free permit.
 /// Slots free stochastically as generations finish, so polling fits better than
 /// a queue: there is no moment to wake a specific waiter.
@@ -522,11 +610,23 @@ pub async fn handle(
 
     // Shed before parsing: an agent transcript is a large body and the paths below
     // walk it more than once, so a flood must be turned away before that cost is
-    // paid. The guard rides the whole request and frees its slot on drop.
+    // paid. A request that cannot get a slot may wait for one, but only while the
+    // waiter queue has room: past `MAX_WAITERS` a flood is still shed here, before
+    // the body is parsed. The guard or waiter place rides the whole request and
+    // frees itself on drop.
     let max_inflight = { state.store.lock().unwrap().settings.max_inflight };
-    let Some(inflight) = try_admit(&state.inflight, max_inflight) else {
-        state.metrics.record_event("shed");
-        return overloaded();
+    let admission = match try_admit(&state.inflight, max_inflight) {
+        Some(guard) => Admission::Admitted(guard),
+        None => match reserve_waiter(&state.waiters) {
+            Some(waiter) => Admission::Waiting {
+                waiter,
+                max_inflight,
+            },
+            None => {
+                state.metrics.record_event("shed");
+                return overloaded();
+            }
+        },
     };
 
     // Common request shape for both paths.
@@ -562,6 +662,11 @@ pub async fn handle(
     // that are not JSON at all.
     let wire = Protocol::of_route(route);
     if method == Method::GET && route == "/v1/models" {
+        let Some(_inflight) = acquire_global_slot(&state, admission, deadline, || true).await
+        else {
+            state.metrics.record_event("shed");
+            return overloaded();
+        };
         return serve_catalog(&state, &aliases, deadline).await;
     }
 
@@ -575,6 +680,11 @@ pub async fn handle(
     // worse than silence: silence leaves the client on its own default, while a
     // wrong n_ctx is a number it will trust.
     if method == Method::GET && route == "/v1/props" {
+        let Some(_inflight) = acquire_global_slot(&state, admission, deadline, || true).await
+        else {
+            state.metrics.record_event("shed");
+            return overloaded();
+        };
         let Some(n_ctx) = state.context_limits.smallest() else {
             return err(
                 StatusCode::NOT_FOUND,
@@ -656,7 +766,7 @@ pub async fn handle(
             requested,
             session,
             wire,
-            inflight,
+            admission,
             tx,
         ));
         return (
@@ -668,6 +778,13 @@ pub async fn handle(
     }
 
     // Buffered path: walk the plan, failing over on retryable errors.
+    // A buffered request waiting for a global slot has no response to heartbeat
+    // yet, so it simply polls until a slot frees; the deadline bounds the wait
+    // and the handler is cancelled when the client goes away.
+    let Some(_inflight) = acquire_global_slot(&state, admission, deadline, || true).await else {
+        state.metrics.record_event("shed");
+        return overloaded();
+    };
     let pool_len = state.pool.read().unwrap().len();
     let offering = state.catalog.providers_offering(&model_label);
     let plan = resolve_plan(requested.as_deref(), &aliases, pool_len, &offering);
@@ -1033,9 +1150,10 @@ async fn stream_proxy(
     requested: Option<String>,
     session: Option<u64>,
     wire: Protocol,
-    // Held for the life of the stream so `max_inflight` bounds live streams too,
-    // not just the brief window before the response is committed.
-    _inflight: InflightGuard,
+    // Either the global slot already held from admission, or a waiter place held
+    // until one frees. It rides the whole stream so `max_inflight` bounds live
+    // streams too, not just the brief window before the response is committed.
+    admission: Admission,
     tx: Tx,
 ) {
     let t0 = Instant::now();
@@ -1044,6 +1162,17 @@ async fn stream_proxy(
     if tx.send(heartbeat_frame()).await.is_err() {
         return;
     }
+    // A request that arrived while the global cap was full waits for its slot
+    // here, after the 200 is committed, so heartbeats can keep the client alive
+    // through the wait. A deadline that passes or a client that disappears ends
+    // the wait and fails the stream as overloaded.
+    let still_here = || tx.try_send(heartbeat_frame()).is_ok() || !tx.is_closed();
+    let Some(_inflight) = acquire_global_slot(&state, admission, deadline, still_here).await else {
+        state.metrics.record_event("shed");
+        record(&state, &client, &model, &path_query, "503", None, t0);
+        let _ = tx.send(sse_error("overloaded")).await;
+        return;
+    };
     let pool_len = state.pool.read().unwrap().len();
     let offering = state.catalog.providers_offering(&model);
     let plan = resolve_plan(requested.as_deref(), &aliases, pool_len, &offering);
@@ -1290,6 +1419,79 @@ mod tests {
             assert!(try_admit(&counter, 1).is_none());
         }
         assert_eq!(counter.load(Ordering::Relaxed), 1);
+    }
+
+    /// S6: waiting requests are tracked in their own counter, capped at
+    /// MAX_WAITERS, and a refusal must hand its place back rather than shrinking
+    /// the queue.
+    #[test]
+    fn waiters_stop_at_the_cap_and_free_on_drop() {
+        let waiters = Arc::new(AtomicUsize::new(0));
+        let held: Vec<_> = (0..MAX_WAITERS)
+            .map(|_| reserve_waiter(&waiters).expect("within the waiter cap"))
+            .collect();
+        assert_eq!(waiters.load(Ordering::Relaxed), MAX_WAITERS);
+        assert!(
+            reserve_waiter(&waiters).is_none(),
+            "a waiter beyond MAX_WAITERS is refused"
+        );
+        assert_eq!(
+            waiters.load(Ordering::Relaxed),
+            MAX_WAITERS,
+            "a refused waiter must not leak its place"
+        );
+        drop(held);
+        assert_eq!(waiters.load(Ordering::Relaxed), 0);
+        assert!(
+            reserve_waiter(&waiters).is_some(),
+            "freed places are reusable"
+        );
+    }
+
+    /// S5: a client that disappears ends the wait rather than holding out for a
+    /// slot that would only serve a client no longer listening.
+    #[tokio::test]
+    async fn a_disappeared_client_stops_waiting_for_a_slot() {
+        let inflight = Arc::new(AtomicUsize::new(0));
+        let _held = try_admit(&inflight, 1).expect("first admitted");
+        let mut beats = 0;
+        let acquired = wait_for_a_slot(&inflight, 1, None, || {
+            beats += 1;
+            false
+        })
+        .await;
+        assert!(acquired.is_none());
+        assert_eq!(beats, 1, "the beat is checked once per poll");
+    }
+
+    /// S5: the request deadline bounds the wait; the caller then sheds with
+    /// `overloaded()` instead of waiting for a slot that would arrive too late.
+    #[tokio::test]
+    async fn a_deadline_bounds_the_wait_for_a_slot() {
+        let inflight = Arc::new(AtomicUsize::new(0));
+        let _held = try_admit(&inflight, 1).expect("first admitted");
+        let deadline = Instant::now() + Duration::from_millis(400);
+        let started = Instant::now();
+        let acquired = wait_for_a_slot(&inflight, 1, Some(deadline), || true).await;
+        assert!(acquired.is_none());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the wait must not outlive the deadline"
+        );
+    }
+
+    /// S5: waiting ends with a slot as soon as one frees.
+    #[tokio::test]
+    async fn waiting_for_a_slot_takes_one_when_it_frees() {
+        let inflight = Arc::new(AtomicUsize::new(0));
+        let held = try_admit(&inflight, 1).expect("first admitted");
+        let releaser = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            drop(held);
+        });
+        let acquired = wait_for_a_slot(&inflight, 1, None, || true).await;
+        assert!(acquired.is_some(), "a freed slot must wake the wait");
+        releaser.await.unwrap();
     }
 
     /// The single most common harness misconfiguration. Two conventions disagree

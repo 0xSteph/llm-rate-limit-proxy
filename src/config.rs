@@ -145,6 +145,15 @@ pub struct Settings {
     pub history_days: u32,
     #[serde(default = "default_max_inflight")]
     pub max_inflight: usize,
+    /// Static per-model concurrency caps. A model named here is held to this
+    /// many requests in flight upstream at once, independent of the adaptive
+    /// governor — the configured value is a ceiling: it is the whole cap while
+    /// the adaptive governor is ungoverned, and the smaller of the two once
+    /// adaptive pressure engages. Empty means no static caps, which is the
+    /// default: an existing store written before the field existed loads
+    /// unchanged.
+    #[serde(default)]
+    pub model_max_inflight: std::collections::HashMap<String, usize>,
     #[serde(default = "default_models_ttl_secs")]
     pub models_ttl_secs: u64,
     /// Source addresses permitted to reach this proxy — bare IPs or CIDR blocks.
@@ -219,6 +228,7 @@ impl Default for Settings {
         Self {
             history_days: default_history_days(),
             max_inflight: default_max_inflight(),
+            model_max_inflight: std::collections::HashMap::new(),
             models_ttl_secs: default_models_ttl_secs(),
             allow_from: Vec::new(),
             model_rates: default_model_rates(),
@@ -372,6 +382,48 @@ mod tests {
     #[test]
     fn superuser_found() {
         assert_eq!(sample().superuser().unwrap().username, "admin");
+    }
+
+    /// S1: a configured static per-model cap is part of the persisted store, so
+    /// a restart keeps it rather than dropping back to ungoverned.
+    #[test]
+    fn model_max_inflight_survives_save_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sc = sample();
+        sc.settings
+            .model_max_inflight
+            .insert("qwen4-35b-a3b".into(), 5);
+        sc.settings
+            .model_max_inflight
+            .insert("glm5.3-flash".into(), 7);
+        save(dir.path(), &sc).unwrap();
+        let loaded = load(dir.path()).unwrap().unwrap();
+        assert_eq!(
+            loaded.settings.model_max_inflight.get("qwen4-35b-a3b"),
+            Some(&5)
+        );
+        assert_eq!(
+            loaded.settings.model_max_inflight.get("glm5.3-flash"),
+            Some(&7)
+        );
+    }
+
+    /// S1: an existing config file written before the field existed must load
+    /// unchanged, with no static caps configured.
+    #[test]
+    fn a_store_written_before_model_caps_existed_loads_with_none() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            store_path(dir.path()),
+            br#"{"version":1,"settings":{"max_inflight":64}}"#,
+        )
+        .unwrap();
+        let loaded = load(dir.path()).unwrap().unwrap();
+        assert_eq!(loaded.settings.max_inflight, 64);
+        assert!(
+            loaded.settings.model_max_inflight.is_empty(),
+            "missing field must default to no static caps"
+        );
     }
 }
 
