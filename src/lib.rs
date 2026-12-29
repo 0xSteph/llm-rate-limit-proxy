@@ -44,6 +44,8 @@ pub struct AppState {
     pub provider_window: Duration,
     /// Requests currently in flight, bounded by `settings.max_inflight`.
     pub inflight: Arc<AtomicUsize>,
+    /// Fired whenever an in-flight slot frees, waking requests queued for one.
+    pub inflight_freed: Arc<tokio::sync::Notify>,
     /// Requests waiting for a global `max_inflight` slot, bounded by `MAX_WAITERS`.
     pub waiters: Arc<AtomicUsize>,
     /// Per-model concurrency gate for provider-side pressure that key failover
@@ -336,6 +338,7 @@ pub async fn run() {
         started: unix_now(),
         dispatch: dispatch::Dispatcher::new(pool.clone()),
         inflight: Arc::new(AtomicUsize::new(0)),
+        inflight_freed: Arc::new(tokio::sync::Notify::new()),
         waiters: Arc::new(AtomicUsize::new(0)),
         governor,
         catalog: Arc::new(models::Catalog::new(Duration::from_secs(models_ttl))),

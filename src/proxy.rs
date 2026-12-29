@@ -149,11 +149,20 @@ fn retry_after(headers: &HeaderMap) -> Option<Duration> {
 /// Holds one concurrency slot, releasing it on drop so a request frees its slot
 /// however it ends — success, error, deadline, or the client hanging up mid-stream
 /// — without every exit path having to remember.
-pub struct InflightGuard(Arc<AtomicUsize>);
+pub struct InflightGuard {
+    counter: Arc<AtomicUsize>,
+    /// Wakes requests waiting for a global slot the moment this slot frees, so a
+    /// release just before a waiter's deadline is seen without waiting for the
+    /// next poll.
+    freed: Option<Arc<tokio::sync::Notify>>,
+}
 
 impl Drop for InflightGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        self.counter.fetch_sub(1, Ordering::Relaxed);
+        if let Some(freed) = &self.freed {
+            freed.notify_waiters();
+        }
     }
 }
 
@@ -163,11 +172,24 @@ impl Drop for InflightGuard {
 /// atomic and concurrent callers can never both observe room and overshoot the cap
 /// the way a separate load-then-increment can.
 pub fn try_admit(counter: &Arc<AtomicUsize>, max: usize) -> Option<InflightGuard> {
+    try_admit_notifying(counter, max, None)
+}
+
+/// Claim a slot like `try_admit`, if one is available, carrying the notifier
+/// fired when this guard drops so queued requests can wake immediately.
+fn try_admit_notifying(
+    counter: &Arc<AtomicUsize>,
+    max: usize,
+    freed: Option<&Arc<tokio::sync::Notify>>,
+) -> Option<InflightGuard> {
     if counter.fetch_add(1, Ordering::Relaxed) >= max {
         counter.fetch_sub(1, Ordering::Relaxed);
         return None;
     }
-    Some(InflightGuard(counter.clone()))
+    Some(InflightGuard {
+        counter: counter.clone(),
+        freed: freed.cloned(),
+    })
 }
 
 /// How often a request waiting for a global `max_inflight` slot re-checks for a
@@ -213,23 +235,53 @@ enum Admission {
     },
 }
 
-/// Wait for a global `max_inflight` slot, polling at `ADMIT_POLL` until one
-/// frees, the deadline would pass, or `beat` says the client is gone. `None`
-/// means the wait failed and the caller sheds as overloaded.
+/// How long to sleep before re-checking a wait, or `None` when the deadline has
+/// actually passed. Sleeping only `min(poll, remaining)` matters at the end of a
+/// budget: a full poll that would cross the deadline must not shed early while
+/// a slot could still free before it.
+fn next_poll_delay(deadline: Option<Instant>, poll: Duration) -> Option<Duration> {
+    match deadline {
+        Some(d) => {
+            let now = Instant::now();
+            if now >= d {
+                None
+            } else {
+                Some(poll.min(d.saturating_duration_since(now)))
+            }
+        }
+        None => Some(poll),
+    }
+}
+
+/// Wait for a global `max_inflight` slot, re-checking at `ADMIT_POLL` intervals
+/// and immediately when a slot is released, until one frees, the deadline has
+/// actually passed, or `beat` says the client is gone. `None` means the wait
+/// failed and the caller sheds as overloaded.
 async fn wait_for_a_slot(
     inflight: &Arc<AtomicUsize>,
     max_inflight: usize,
     deadline: Option<Instant>,
+    freed: Option<&Arc<tokio::sync::Notify>>,
     mut beat: impl FnMut() -> bool,
 ) -> Option<InflightGuard> {
     loop {
-        if let Some(guard) = try_admit(inflight, max_inflight) {
+        if let Some(guard) = try_admit_notifying(inflight, max_inflight, freed) {
             return Some(guard);
         }
-        if deadline.is_some_and(|d| Instant::now() + ADMIT_POLL >= d) {
-            return None;
+        let delay = next_poll_delay(deadline, ADMIT_POLL)?;
+        match freed {
+            Some(notify) => {
+                // Register before sleeping so a slot freed between the failed
+                // admission check and the sleep wakes this waiter right away.
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = &mut notified => {}
+                }
+            }
+            None => tokio::time::sleep(delay).await,
         }
-        tokio::time::sleep(ADMIT_POLL).await;
         if !beat() {
             return None;
         }
@@ -251,7 +303,14 @@ async fn acquire_global_slot(
             waiter,
             max_inflight,
         } => {
-            let acquired = wait_for_a_slot(&state.inflight, max_inflight, deadline, beat).await;
+            let acquired = wait_for_a_slot(
+                &state.inflight,
+                max_inflight,
+                deadline,
+                Some(&state.inflight_freed),
+                beat,
+            )
+            .await;
             drop(waiter);
             acquired
         }
@@ -263,10 +322,10 @@ async fn acquire_global_slot(
 /// a queue: there is no moment to wake a specific waiter.
 const GOVERNOR_POLL: Duration = Duration::from_millis(250);
 
-/// Wait for a model-concurrency permit, giving up if the deadline would pass
-/// first. Ungoverned models return immediately. `beat` is invoked once per poll
-/// so a committed stream can keep its client alive; returning false means the
-/// client is gone.
+/// Wait for a model-concurrency permit, giving up once the deadline has
+/// actually passed. Ungoverned models return immediately. `beat` is invoked
+/// once per poll so a committed stream can keep its client alive; returning
+/// false means the client is gone.
 async fn admit_model(
     state: &Arc<AppState>,
     model: &str,
@@ -277,10 +336,8 @@ async fn admit_model(
         if let Some(permit) = governor::admit(&state.governor, model, Instant::now()) {
             return Some(permit);
         }
-        if deadline.is_some_and(|d| Instant::now() + GOVERNOR_POLL >= d) {
-            return None;
-        }
-        tokio::time::sleep(GOVERNOR_POLL).await;
+        let delay = next_poll_delay(deadline, GOVERNOR_POLL)?;
+        tokio::time::sleep(delay).await;
         if !beat() {
             return None;
         }
@@ -615,19 +672,20 @@ pub async fn handle(
     // the body is parsed. The guard or waiter place rides the whole request and
     // frees itself on drop.
     let max_inflight = { state.store.lock().unwrap().settings.max_inflight };
-    let admission = match try_admit(&state.inflight, max_inflight) {
-        Some(guard) => Admission::Admitted(guard),
-        None => match reserve_waiter(&state.waiters) {
-            Some(waiter) => Admission::Waiting {
-                waiter,
-                max_inflight,
+    let admission =
+        match try_admit_notifying(&state.inflight, max_inflight, Some(&state.inflight_freed)) {
+            Some(guard) => Admission::Admitted(guard),
+            None => match reserve_waiter(&state.waiters) {
+                Some(waiter) => Admission::Waiting {
+                    waiter,
+                    max_inflight,
+                },
+                None => {
+                    state.metrics.record_event("shed");
+                    return overloaded();
+                }
             },
-            None => {
-                state.metrics.record_event("shed");
-                return overloaded();
-            }
-        },
-    };
+        };
 
     // Common request shape for both paths.
     let deadline = parse_deadline(&headers);
@@ -1455,7 +1513,7 @@ mod tests {
         let inflight = Arc::new(AtomicUsize::new(0));
         let _held = try_admit(&inflight, 1).expect("first admitted");
         let mut beats = 0;
-        let acquired = wait_for_a_slot(&inflight, 1, None, || {
+        let acquired = wait_for_a_slot(&inflight, 1, None, None, || {
             beats += 1;
             false
         })
@@ -1472,7 +1530,7 @@ mod tests {
         let _held = try_admit(&inflight, 1).expect("first admitted");
         let deadline = Instant::now() + Duration::from_millis(400);
         let started = Instant::now();
-        let acquired = wait_for_a_slot(&inflight, 1, Some(deadline), || true).await;
+        let acquired = wait_for_a_slot(&inflight, 1, Some(deadline), None, || true).await;
         assert!(acquired.is_none());
         assert!(
             started.elapsed() < Duration::from_secs(2),
@@ -1489,8 +1547,28 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(150)).await;
             drop(held);
         });
-        let acquired = wait_for_a_slot(&inflight, 1, None, || true).await;
+        let acquired = wait_for_a_slot(&inflight, 1, None, None, || true).await;
         assert!(acquired.is_some(), "a freed slot must wake the wait");
+        releaser.await.unwrap();
+    }
+
+    /// S5: a slot that frees before the deadline must be taken, even when the
+    /// final partial poll would otherwise cross the deadline and shed early.
+    #[tokio::test]
+    async fn a_slot_freed_before_the_deadline_is_not_shed_early() {
+        let inflight = Arc::new(AtomicUsize::new(0));
+        let freed = Arc::new(tokio::sync::Notify::new());
+        let held = try_admit_notifying(&inflight, 1, Some(&freed)).expect("first admitted");
+        let releaser = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(875)).await;
+            drop(held);
+        });
+        let deadline = Instant::now() + Duration::from_millis(1000);
+        let acquired = wait_for_a_slot(&inflight, 1, Some(deadline), Some(&freed), || true).await;
+        assert!(
+            acquired.is_some(),
+            "a slot freed before the deadline must serve the waiter"
+        );
         releaser.await.unwrap();
     }
 

@@ -437,6 +437,41 @@ pub async fn start_first_slow_mock(first_delay: Duration) -> String {
     format!("http://127.0.0.1:{port}")
 }
 
+/// A mock provider whose first request blocks until the test fires the returned
+/// release sender, while any later request answers immediately — lets a test
+/// free the proxy's only global slot at an exact moment inside a waiter's
+/// deadline, without relying on a sleep to time the release.
+pub async fn start_gated_mock() -> (String, tokio::sync::oneshot::Sender<()>) {
+    let (release, wait) = tokio::sync::oneshot::channel::<()>();
+    let wait = Arc::new(tokio::sync::Mutex::new(Some(wait)));
+    let seen = Arc::new(AtomicUsize::new(0));
+    let app = axum::Router::new().route(
+        "/{*rest}",
+        axum::routing::any(move || {
+            let wait = wait.clone();
+            let seen = seen.clone();
+            async move {
+                if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let rx = wait.lock().await.take();
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                }
+                (
+                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                    r#"{"mock":"ok"}"#,
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://127.0.0.1:{port}"), release)
+}
+
 /// A mock provider that 429s any request bearing `bad_key` and 200s the rest —
 /// lets a test prove the proxy fails a request over from a bad key to a good one.
 pub async fn start_failover_mock(bad_key: &str) -> String {

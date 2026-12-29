@@ -444,6 +444,102 @@ async fn a_waiting_request_past_its_deadline_is_shed_as_overloaded() {
     held.abort();
 }
 
+/// S5: a waiter must not be shed early because the next full poll would cross
+/// its deadline — a slot that frees before the deadline serves the request.
+#[tokio::test]
+async fn a_waiter_is_served_when_the_slot_frees_before_its_deadline() {
+    let (mock, release) = support::start_gated_mock().await;
+    let (s, secret) = server_with_one_inflight_slot(&mock).await;
+
+    // Hold the only slot until the test releases it, well inside the waiter's
+    // deadline but after the poll that would otherwise shed it early.
+    let held = spawn_chat(&s, &secret, "{}");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let (c, url, sec) = (s.client.clone(), s.base_url.clone(), secret.clone());
+    let waiter = tokio::spawn(async move {
+        c.post(format!("{url}/v1/chat/completions"))
+            .header("authorization", format!("Bearer {sec}"))
+            .header("x-llm-rate-limit-proxy-deadline-ms", "1500")
+            .body("{}")
+            .send()
+            .await
+            .unwrap()
+    });
+    tokio::time::sleep(Duration::from_millis(1350)).await;
+    let _ = release.send(());
+
+    let served = waiter.await.unwrap();
+    assert_eq!(
+        served.status(),
+        200,
+        "a slot freed before the deadline must serve the waiter, not shed it early"
+    );
+    assert_eq!(held.await.unwrap().status(), 200);
+}
+
+/// S5/S6: waiters shed when their own deadline expires must hand their waiter
+/// places back, so a later request can still wait for a slot rather than being
+/// turned away as overflow.
+#[tokio::test]
+async fn expired_deadline_waiters_release_their_places() {
+    let mock = support::start_first_slow_mock(Duration::from_secs(3)).await;
+    let (s, secret) = server_with_one_inflight_slot(&mock).await;
+
+    let held = spawn_chat(&s, &secret, "{}");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // Fill every waiter place, each with a short deadline so they all shed.
+    let expired: Vec<_> = (0..llm_rate_limit_proxy::proxy::MAX_WAITERS)
+        .map(|_| {
+            let (c, url, sec) = (s.client.clone(), s.base_url.clone(), secret.clone());
+            tokio::spawn(async move {
+                c.post(format!("{url}/v1/chat/completions"))
+                    .header("authorization", format!("Bearer {sec}"))
+                    .header("x-llm-rate-limit-proxy-deadline-ms", "300")
+                    .body("{}")
+                    .send()
+                    .await
+                    .unwrap()
+            })
+        })
+        .collect();
+    for task in expired {
+        let r = task.await.unwrap();
+        assert_eq!(
+            r.status(),
+            503,
+            "a waiter whose deadline expires must shed as overloaded"
+        );
+        let body: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "overloaded");
+    }
+
+    // Every expired waiter's place is free again, so a fresh request can wait
+    // for the slot instead of being refused by a leaked waiter count.
+    let fresh_at = std::time::Instant::now();
+    let fresh = s
+        .client
+        .post(format!("{}/v1/chat/completions", s.base_url))
+        .header("authorization", format!("Bearer {secret}"))
+        .header("x-llm-rate-limit-proxy-deadline-ms", "5000")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        fresh.status(),
+        200,
+        "expired waiters must release their places for the next request"
+    );
+    assert!(
+        fresh_at.elapsed() >= Duration::from_millis(500),
+        "the fresh request must wait for the slot, took {:?}",
+        fresh_at.elapsed()
+    );
+    assert_eq!(held.await.unwrap().status(), 200);
+}
+
 /// S5: a streaming request waiting for a global slot keeps its client alive
 /// with SSE heartbeats, then delivers the upstream stream once a slot frees.
 #[tokio::test]
