@@ -523,6 +523,33 @@ mod tests {
         );
     }
 
+    /// R4-DissolveStaleLimit does not reproduce: dissolving clears a stale
+    /// adaptive limit to ungoverned, while a configured static cap still holds.
+    #[test]
+    fn dissolving_clears_the_adaptive_limit_and_keeps_a_static_cap() {
+        let g = governor();
+        let start = Instant::now();
+        g.note_rebuff("adaptive", 0, start);
+        g.note_rebuff("adaptive", 1, start);
+        g.set_static_caps(&static_caps(&[("capped", 5)]));
+        g.note_rebuff("capped", 0, start);
+        g.note_rebuff("capped", 1, start);
+        assert!(g.limit("adaptive", start) > 0);
+        assert!(g.limit("capped", start) > 0);
+
+        let quiet = start + DISSOLVE_AFTER + Duration::from_secs(1);
+        assert_eq!(
+            g.limit("adaptive", quiet),
+            0,
+            "dissolve must clear the stale adaptive cap"
+        );
+        assert_eq!(
+            g.limit("capped", quiet),
+            5,
+            "dissolve must still honour the configured static cap"
+        );
+    }
+
     // --- Static per-model caps (S3, S4) ------------------------------------
 
     fn static_caps(pairs: &[(&str, usize)]) -> HashMap<String, usize> {
