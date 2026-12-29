@@ -13,7 +13,7 @@ pub mod settings;
 pub mod setup;
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -110,7 +110,7 @@ async fn metrics_handler(State(state): State<Arc<AppState>>) -> impl IntoRespons
             axum::http::header::CONTENT_TYPE,
             "text/plain; version=0.0.4",
         )],
-        state.metrics.render(),
+        state.metrics.render(state.waiters.load(Ordering::Relaxed)),
     )
 }
 

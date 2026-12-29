@@ -289,6 +289,11 @@ the data plane is closed and browsers are sent to the wizard.
 HTTP Basic with any operator account, and answers `401` rather than redirecting,
 because a scraper cannot follow a redirect into a login page.
 
+Alongside the request counters it exports two gauges for global-admission
+backpressure, both read at scrape time: `llm_rate_limit_proxy_waiters` is the
+current number of requests waiting for a `max_inflight` slot, and
+`llm_rate_limit_proxy_max_waiters` is the configured waiter cap (`MAX_WAITERS`, 64).
+
 ```yaml
 scrape_configs:
   - job_name: llm-rate-limit-proxy

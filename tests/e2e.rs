@@ -1723,11 +1723,19 @@ async fn prometheus_can_scrape_metrics_with_credentials() {
         .await
         .unwrap();
     assert_eq!(good.status(), 200);
-    assert!(good
-        .text()
-        .await
-        .unwrap()
-        .contains("llm_rate_limit_proxy_requests_total"));
+    let text = good.text().await.unwrap();
+    assert!(text.contains("llm_rate_limit_proxy_requests_total"));
+    assert!(
+        text.contains("llm_rate_limit_proxy_waiters 0"),
+        "waiter gauge missing: {text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "llm_rate_limit_proxy_max_waiters {}",
+            llm_rate_limit_proxy::proxy::MAX_WAITERS
+        )),
+        "waiter cap gauge missing: {text}"
+    );
 
     let wrong = anon
         .get(format!("{}/metrics", s.base_url))
