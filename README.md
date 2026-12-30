@@ -115,7 +115,10 @@ adaptive pressure may still cut below it and growth never climbs past it. A
 value of `0` is refused with HTTP 400 and `model_max_inflight must be at least
 1`, and the rejected update leaves the stored settings unchanged. Every
 statically capped model is listed by `/api/pressure` with its `limit` and
-`inflight`, even while idle and before the governor has seen any rebuff.
+`inflight`, even while idle and before the governor has seen any rebuff. The
+governor tracks at most `MAX_MODEL_ENTRIES` (500) distinct model names at a
+time; new client-supplied names beyond that are served ungoverned rather than
+allowed to grow the map without bound.
 
 **A full global cap makes a request wait instead of failing.** When
 `max_inflight` requests are already running, a new request polls for a freed
@@ -126,8 +129,12 @@ and `Retry-After`, while a streaming request that already committed its stream
 reports the same `overloaded` code as an SSE error frame. A streaming request
 waiting for a slot keeps its client alive with SSE heartbeats, and a request
 whose client disappears stops waiting. At most `MAX_WAITERS` (64) requests may
-wait for a global slot at once; beyond that a flood is turned away immediately
-with the same `overloaded` response, before the body is parsed.
+wait for a global slot at once, and any one authenticated client may hold at
+most `MAX_WAITERS_PER_CLIENT` (16) of those places, so a single client flooding
+the queue cannot starve the others; beyond either bound a flood is turned away
+immediately with the same `overloaded` response, before the body is parsed. A
+request that sent no deadline header does not wait forever either: its wait is
+bounded server-side by `DEFAULT_WAIT_MS` (30 s).
 
 To be explicit about what this is not: it does not raise anyone's rate limit and
 is not a way around anyone's terms of service. Each key is held to its own
@@ -153,7 +160,9 @@ the limit stops being *your* problem and becomes the proxy's.
   adaptive governor engages, the effective cap is the smaller of the two
 - Optional absolute request deadlines via `X-Llm-Rate-Limit-Proxy-Deadline-Ms`
 - Bounded concurrency that waits for a slot instead of shedding, bounded by the
-  request deadline and `MAX_WAITERS` (64) waiters so a flood still sheds fast
+  request deadline (or a 30 s server default when the client sent none), a
+  per-client share (`MAX_WAITERS_PER_CLIENT`, 16) and `MAX_WAITERS` (64)
+  waiters overall, so a flood still sheds fast
 
 **Multi-provider**
 

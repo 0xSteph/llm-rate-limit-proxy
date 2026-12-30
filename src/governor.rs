@@ -43,6 +43,13 @@ const ADJUST_COOLDOWN: Duration = Duration::from_secs(5);
 /// and a provider that cannot serve two at once has a problem no gate fixes.
 const MIN_LIMIT: usize = 2;
 
+/// Beyond this many distinct tracked models, new client-supplied model names
+/// are ignored rather than given an entry, mirroring how metrics caps its
+/// series at `MAX_SERIES`. Model names arrive in request bodies, so a map
+/// keyed on one grows as far as a caller cares to push it; without this cap,
+/// `admit` and `note_rebuff` hand an attacker unbounded memory growth.
+const MAX_MODEL_ENTRIES: usize = 500;
+
 /// Additive increase: a model with no rebuff for this long gets one more permit.
 /// Cutting hard and climbing back slowly is what stops a transient blip from
 /// parking a model at a cap it no longer needs.
@@ -123,7 +130,17 @@ impl Governor {
     /// is to back off decisively and climb back, not to guess a number.
     pub fn note_rebuff(&self, model: &str, lane: usize, now: Instant) {
         let mut models = self.models.lock().unwrap();
-        let state = models.entry(model.to_string()).or_default();
+        let state = match models.get_mut(model) {
+            Some(state) => state,
+            None => {
+                // The map is full and this model has never been tracked: ignore
+                // the rebuff rather than grow the map on client-supplied input.
+                if models.len() >= MAX_MODEL_ENTRIES {
+                    return;
+                }
+                models.entry(model.to_string()).or_default()
+            }
+        };
         state.prune(now);
         state.rebuffs.push((now, lane));
         state.last_rebuff = Some(now);
@@ -266,7 +283,23 @@ impl Governor {
 pub fn admit(gov: &Arc<Governor>, model: &str, now: Instant) -> Option<ModelPermit> {
     let limit = gov.limit(model, now);
     let mut models = gov.models.lock().unwrap();
-    let state = models.entry(model.to_string()).or_default();
+    let state = match models.get_mut(model) {
+        Some(state) => state,
+        None => {
+            // The map is full and this model has never been tracked: it is
+            // ungoverned (`limit` above returned 0), so admit it without an
+            // entry rather than grow the map on client-supplied input. The
+            // permit's drop finds no entry and is a no-op, so nothing leaks
+            // either way.
+            if models.len() >= MAX_MODEL_ENTRIES {
+                return Some(ModelPermit {
+                    governor: gov.clone(),
+                    model: model.to_string(),
+                });
+            }
+            models.entry(model.to_string()).or_default()
+        }
+    };
     if limit > 0 && state.inflight >= limit {
         return None;
     }
@@ -672,6 +705,38 @@ mod tests {
         let reported = g.pressured(now);
         assert_eq!(reported[0].limit, 5);
         assert_eq!(reported[0].inflight, 2);
+    }
+
+    /// Security review: `admit` and `note_rebuff` create a map entry per
+    /// client-supplied model name, so without a cap the map grows as far as a
+    /// caller cares to push it. Past `MAX_MODEL_ENTRIES` new names are ignored
+    /// the way metrics folds its series past `MAX_SERIES`; already-tracked
+    /// models keep governing normally, and an untracked one beyond the cap is
+    /// still admitted (ungoverned) rather than refused.
+    #[test]
+    fn the_tracked_model_map_is_bounded() {
+        let g = governor();
+        let now = Instant::now();
+
+        // A model tracked before the map filled still governs normally.
+        let held: Vec<_> = (0..4).map(|_| admit(&g, "tracked", now).unwrap()).collect();
+        g.note_rebuff("tracked", 0, now);
+        g.note_rebuff("tracked", 1, now);
+        drop(held);
+        assert!(g.limit("tracked", now) > 0, "a tracked model still governs");
+
+        for i in 0..(MAX_MODEL_ENTRIES + 100) {
+            admit(&g, &format!("m{i}"), now);
+            g.note_rebuff(&format!("n{i}"), 0, now);
+        }
+        let len = g.models.lock().unwrap().len();
+        assert!(len <= MAX_MODEL_ENTRIES, "model map grew to {len}");
+
+        // An untracked model beyond the cap is admitted ungoverned, not refused.
+        assert!(
+            admit(&g, "beyond-the-cap", now).is_some(),
+            "a new model past the cap must still be served, just ungoverned"
+        );
     }
 
     /// A settings save replaces the whole map, so a model omitted from the new

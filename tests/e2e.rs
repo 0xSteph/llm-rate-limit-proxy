@@ -359,6 +359,54 @@ async fn server_with_one_inflight_slot(mock: &str) -> (Server, String) {
     (s, client_secret)
 }
 
+/// Seed one provider with a single key, a global in-flight cap of 1, and `n`
+/// client keys, so tests that fill the whole waiter queue can spread it across
+/// identities the way real traffic would — one client alone may hold only its
+/// own share (`MAX_WAITERS_PER_CLIENT`) of the queue.
+async fn server_with_one_inflight_slot_many_clients(mock: &str, n: usize) -> (Server, Vec<String>) {
+    use llm_rate_limit_proxy::auth::{hash_password, new_client_key};
+    use llm_rate_limit_proxy::config::{
+        Provider, ProviderKey, Role, Settings, StoredConfig, User, STORE_VERSION,
+    };
+
+    let mut secrets = Vec::with_capacity(n);
+    let mut clients = Vec::with_capacity(n);
+    for i in 0..n {
+        // Distinct labels: the waiter identity is the client's label, not its
+        // secret, so same-labelled clients would share one queue share.
+        let (secret, rec) = new_client_key(&format!("client-{i}"), "admin");
+        secrets.push(secret);
+        clients.push(rec);
+    }
+    let store = StoredConfig {
+        version: STORE_VERSION,
+        users: vec![User {
+            username: "admin".into(),
+            pw_hash: hash_password("password123"),
+            role: Role::Superuser,
+        }],
+        providers: vec![Provider {
+            name: "mock".into(),
+            base_url: mock.to_string(),
+            protocol: Default::default(),
+            keys: vec![ProviderKey {
+                key: "k".into(),
+                enabled: true,
+                rpm: 40,
+                owner: "admin".into(),
+            }],
+        }],
+        clients,
+        aliases: vec![],
+        settings: Settings {
+            max_inflight: 1,
+            ..Default::default()
+        },
+    };
+    let s = Server::start_seeded(&store, &[]).await;
+    (s, secrets)
+}
+
 /// Spawn a request that holds or waits for a global slot; the response type is
 /// returned so a test can observe how it ended.
 fn spawn_chat(
@@ -484,15 +532,21 @@ async fn a_waiter_is_served_when_the_slot_frees_before_its_deadline() {
 #[tokio::test]
 async fn expired_deadline_waiters_release_their_places() {
     let mock = support::start_first_slow_mock(Duration::from_secs(3)).await;
-    let (s, secret) = server_with_one_inflight_slot(&mock).await;
+    // Enough identities to queue the whole set: one client may hold only its
+    // own share of the waiter queue.
+    let (s, secrets) = server_with_one_inflight_slot_many_clients(&mock, 8).await;
 
-    let held = spawn_chat(&s, &secret, "{}");
+    let held = spawn_chat(&s, &secrets[0], "{}");
     tokio::time::sleep(Duration::from_millis(150)).await;
 
     // Fill every waiter place, each with a short deadline so they all shed.
     let expired: Vec<_> = (0..llm_rate_limit_proxy::proxy::MAX_WAITERS)
-        .map(|_| {
-            let (c, url, sec) = (s.client.clone(), s.base_url.clone(), secret.clone());
+        .map(|i| {
+            let (c, url, sec) = (
+                s.client.clone(),
+                s.base_url.clone(),
+                secrets[i % secrets.len()].clone(),
+            );
             tokio::spawn(async move {
                 c.post(format!("{url}/v1/chat/completions"))
                     .header("authorization", format!("Bearer {sec}"))
@@ -521,7 +575,7 @@ async fn expired_deadline_waiters_release_their_places() {
     let fresh = s
         .client
         .post(format!("{}/v1/chat/completions", s.base_url))
-        .header("authorization", format!("Bearer {secret}"))
+        .header("authorization", format!("Bearer {}", secrets[0]))
         .header("x-llm-rate-limit-proxy-deadline-ms", "5000")
         .body("{}")
         .send()
@@ -606,13 +660,15 @@ async fn a_stream_waiting_past_its_deadline_reports_overloaded() {
 #[tokio::test]
 async fn more_than_max_waiters_are_shed_immediately() {
     let mock = support::start_first_slow_mock(Duration::from_secs(3)).await;
-    let (s, secret) = server_with_one_inflight_slot(&mock).await;
+    // Enough identities to queue the whole set: one client may hold only its
+    // own share of the waiter queue.
+    let (s, secrets) = server_with_one_inflight_slot_many_clients(&mock, 8).await;
 
-    let held = spawn_chat(&s, &secret, "{}");
+    let held = spawn_chat(&s, &secrets[0], "{}");
     tokio::time::sleep(Duration::from_millis(150)).await;
 
     let waiters: Vec<_> = (0..llm_rate_limit_proxy::proxy::MAX_WAITERS)
-        .map(|_| spawn_chat(&s, &secret, "{}"))
+        .map(|i| spawn_chat(&s, &secrets[i % secrets.len()], "{}"))
         .collect();
     tokio::time::sleep(Duration::from_millis(700)).await;
     assert!(
@@ -624,7 +680,7 @@ async fn more_than_max_waiters_are_shed_immediately() {
     let overflow = s
         .client
         .post(format!("{}/v1/chat/completions", s.base_url))
-        .header("authorization", format!("Bearer {secret}"))
+        .header("authorization", format!("Bearer {}", secrets[0]))
         .body("{}")
         .send()
         .await
@@ -651,13 +707,15 @@ async fn more_than_max_waiters_are_shed_immediately() {
 #[tokio::test]
 async fn a_disappeared_waiting_client_releases_its_waiter_slot() {
     let mock = support::start_first_slow_mock(Duration::from_secs(3)).await;
-    let (s, secret) = server_with_one_inflight_slot(&mock).await;
+    // Enough identities to queue the whole set: one client may hold only its
+    // own share of the waiter queue.
+    let (s, secrets) = server_with_one_inflight_slot_many_clients(&mock, 8).await;
 
-    let held = spawn_chat(&s, &secret, "{}");
+    let held = spawn_chat(&s, &secrets[0], "{}");
     tokio::time::sleep(Duration::from_millis(150)).await;
 
     let abandoned: Vec<_> = (0..llm_rate_limit_proxy::proxy::MAX_WAITERS)
-        .map(|_| spawn_chat(&s, &secret, "{}"))
+        .map(|i| spawn_chat(&s, &secrets[i % secrets.len()], "{}"))
         .collect();
     tokio::time::sleep(Duration::from_millis(700)).await;
     assert!(
@@ -676,7 +734,7 @@ async fn a_disappeared_waiting_client_releases_its_waiter_slot() {
     let fresh = s
         .client
         .post(format!("{}/v1/chat/completions", s.base_url))
-        .header("authorization", format!("Bearer {secret}"))
+        .header("authorization", format!("Bearer {}", secrets[0]))
         .body("{}")
         .send()
         .await

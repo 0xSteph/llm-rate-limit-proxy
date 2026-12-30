@@ -3,9 +3,10 @@
 //! model, forwarding, and failing over on retryable errors. Buffered and streaming
 //! (SSE, with heartbeats) responses share the same planning + failover logic.
 
+use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
@@ -202,27 +203,75 @@ const ADMIT_POLL: Duration = Duration::from_millis(250);
 /// whose bodies still have to be walked.
 pub const MAX_WAITERS: usize = 64;
 
+/// How many places in the waiter set one authenticated client may hold at once.
+/// A fraction of `MAX_WAITERS`, so a single client flooding the queue cannot
+/// occupy every place and starve all the others out of the shared cap.
+pub const MAX_WAITERS_PER_CLIENT: usize = 16;
+
+/// Server-side bound on waiting for capacity when the client sent no deadline
+/// header. Without it a request with no `DEADLINE_HEADER` polls forever — the
+/// one load shape the deadline mechanism cannot bound, because the client that
+/// would bound it never sent one.
+const DEFAULT_WAIT_MS: u64 = 30_000;
+
 /// Holds one place in `waiters` for as long as a request waits for a global slot,
-/// releasing it on drop so a deadline, a client that disappeared, or a completed
-/// request cannot leak a waiter place.
-struct WaiterGuard(Arc<AtomicUsize>);
+/// releasing it — and the client's share of the queue — on drop, so a deadline, a
+/// client that disappeared, or a completed request cannot leak a waiter place.
+struct WaiterGuard {
+    global: Arc<AtomicUsize>,
+    /// The authenticated client holding this place, so its share of the queue
+    /// is released however the wait ends.
+    client: Option<String>,
+}
 
 impl Drop for WaiterGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        self.global.fetch_sub(1, Ordering::Relaxed);
+        if let Some(client) = &self.client {
+            let mut counts = CLIENT_WAITERS.lock().unwrap();
+            if let Some(count) = counts.get_mut(client) {
+                *count -= 1;
+                if *count == 0 {
+                    counts.remove(client);
+                }
+            }
+        }
     }
 }
 
+/// Waiting counts per authenticated client, keyed by the same label the rate
+/// limiter and lane accounting use. Process-global because only the proxy
+/// admits waiters, and one process serves every client.
+static CLIENT_WAITERS: LazyLock<Mutex<HashMap<String, usize>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
 /// Claim a place in the queue of requests waiting for a global slot, or `None`
-/// when `MAX_WAITERS` are already waiting. The count is claimed before the cap
-/// is checked and handed back on refusal, matching `try_admit`.
-fn reserve_waiter(waiters: &Arc<AtomicUsize>) -> Option<WaiterGuard> {
+/// when `MAX_WAITERS` are already waiting globally, or `client` already holds
+/// its share of `MAX_WAITERS_PER_CLIENT`. Keying by the authenticated identity
+/// stops one client from occupying the whole queue. The global count is claimed
+/// before the caps are checked and handed back on refusal, matching
+/// `try_admit`; the per-client count is taken only on success and released by
+/// the guard's drop, so every exit path unwinds it.
+fn reserve_waiter(waiters: &Arc<AtomicUsize>, client: Option<&str>) -> Option<WaiterGuard> {
     let before = waiters.fetch_add(1, Ordering::Relaxed);
     if before >= MAX_WAITERS {
         waiters.fetch_sub(1, Ordering::Relaxed);
         return None;
     }
-    Some(WaiterGuard(waiters.clone()))
+    if let Some(client) = client {
+        let mut counts = CLIENT_WAITERS.lock().unwrap();
+        let count = counts.entry(client.to_string()).or_default();
+        if *count >= MAX_WAITERS_PER_CLIENT {
+            drop(counts);
+            waiters.fetch_sub(1, Ordering::Relaxed);
+            return None;
+        }
+        *count += 1;
+    }
+    Some(WaiterGuard {
+        global: waiters.clone(),
+        client: client.map(str::to_string),
+    })
 }
 
 /// A request's global-slot state: either already admitted, or holding a waiter
@@ -253,10 +302,19 @@ fn next_poll_delay(deadline: Option<Instant>, poll: Duration) -> Option<Duration
     }
 }
 
+/// The deadline that bounds one wait for capacity: the client's own, or the
+/// server default when it sent none. Resolved once per wait rather than per
+/// poll — re-deriving it every iteration would push the bound forward each time
+/// and wait forever anyway.
+fn wait_bound(deadline: Option<Instant>) -> Instant {
+    deadline.unwrap_or_else(|| Instant::now() + Duration::from_millis(DEFAULT_WAIT_MS))
+}
+
 /// Wait for a global `max_inflight` slot, re-checking at `ADMIT_POLL` intervals
-/// and immediately when a slot is released, until one frees, the deadline has
-/// actually passed, or `beat` says the client is gone. `None` means the wait
-/// failed and the caller sheds as overloaded.
+/// and immediately when a slot is released, until one frees, the wait's bound
+/// has actually passed, or `beat` says the client is gone. A request with no
+/// deadline header is bounded by the server default, so it cannot poll forever.
+/// `None` means the wait failed and the caller sheds as overloaded.
 async fn wait_for_a_slot(
     inflight: &Arc<AtomicUsize>,
     max_inflight: usize,
@@ -264,6 +322,7 @@ async fn wait_for_a_slot(
     freed: Option<&Arc<tokio::sync::Notify>>,
     mut beat: impl FnMut() -> bool,
 ) -> Option<InflightGuard> {
+    let deadline = Some(wait_bound(deadline));
     loop {
         if let Some(guard) = try_admit_notifying(inflight, max_inflight, freed) {
             return Some(guard);
@@ -322,16 +381,19 @@ async fn acquire_global_slot(
 /// a queue: there is no moment to wake a specific waiter.
 const GOVERNOR_POLL: Duration = Duration::from_millis(250);
 
-/// Wait for a model-concurrency permit, giving up once the deadline has
-/// actually passed. Ungoverned models return immediately. `beat` is invoked
-/// once per poll so a committed stream can keep its client alive; returning
-/// false means the client is gone.
+/// Wait for a model-concurrency permit, giving up once the wait's bound has
+/// actually passed — the client's deadline, or the server default when it sent
+/// none, so a deadline-less request cannot poll on a saturated model forever.
+/// Ungoverned models return immediately. `beat` is invoked once per poll so a
+/// committed stream can keep its client alive; returning false means the client
+/// is gone.
 async fn admit_model(
     state: &Arc<AppState>,
     model: &str,
     deadline: Option<Instant>,
     mut beat: impl FnMut() -> bool,
 ) -> Option<governor::ModelPermit> {
+    let deadline = Some(wait_bound(deadline));
     loop {
         if let Some(permit) = governor::admit(&state.governor, model, Instant::now()) {
             return Some(permit);
@@ -668,14 +730,14 @@ pub async fn handle(
     // Shed before parsing: an agent transcript is a large body and the paths below
     // walk it more than once, so a flood must be turned away before that cost is
     // paid. A request that cannot get a slot may wait for one, but only while the
-    // waiter queue has room: past `MAX_WAITERS` a flood is still shed here, before
-    // the body is parsed. The guard or waiter place rides the whole request and
-    // frees itself on drop.
+    // waiter queue has room: past `MAX_WAITERS` — globally, or for this one
+    // client's own share — a flood is still shed here, before the body is parsed.
+    // The guard or waiter place rides the whole request and frees itself on drop.
     let max_inflight = { state.store.lock().unwrap().settings.max_inflight };
     let admission =
         match try_admit_notifying(&state.inflight, max_inflight, Some(&state.inflight_freed)) {
             Some(guard) => Admission::Admitted(guard),
-            None => match reserve_waiter(&state.waiters) {
+            None => match reserve_waiter(&state.waiters, Some(&client)) {
                 Some(waiter) => Admission::Waiting {
                     waiter,
                     max_inflight,
@@ -1486,11 +1548,11 @@ mod tests {
     fn waiters_stop_at_the_cap_and_free_on_drop() {
         let waiters = Arc::new(AtomicUsize::new(0));
         let held: Vec<_> = (0..MAX_WAITERS)
-            .map(|_| reserve_waiter(&waiters).expect("within the waiter cap"))
+            .map(|_| reserve_waiter(&waiters, None).expect("within the waiter cap"))
             .collect();
         assert_eq!(waiters.load(Ordering::Relaxed), MAX_WAITERS);
         assert!(
-            reserve_waiter(&waiters).is_none(),
+            reserve_waiter(&waiters, None).is_none(),
             "a waiter beyond MAX_WAITERS is refused"
         );
         assert_eq!(
@@ -1501,8 +1563,72 @@ mod tests {
         drop(held);
         assert_eq!(waiters.load(Ordering::Relaxed), 0);
         assert!(
-            reserve_waiter(&waiters).is_some(),
+            reserve_waiter(&waiters, None).is_some(),
             "freed places are reusable"
+        );
+    }
+
+    /// One client cannot occupy the whole waiter set: past its own share its
+    /// further requests are refused (without leaking the global place they
+    /// speculatively claimed), while other clients can still queue.
+    #[test]
+    fn one_client_cannot_occupy_the_whole_waiter_set() {
+        let waiters = Arc::new(AtomicUsize::new(0));
+        let held: Vec<_> = (0..MAX_WAITERS_PER_CLIENT)
+            .map(|_| reserve_waiter(&waiters, Some("client-a")).expect("up to its own share"))
+            .collect();
+        assert_eq!(
+            waiters.load(Ordering::Relaxed),
+            MAX_WAITERS_PER_CLIENT,
+            "a refused waiter must not leak the global place it claimed"
+        );
+        assert!(
+            reserve_waiter(&waiters, Some("client-a")).is_none(),
+            "a client beyond its own share is refused"
+        );
+        assert_eq!(
+            waiters.load(Ordering::Relaxed),
+            MAX_WAITERS_PER_CLIENT,
+            "the refused place must be handed back, not leaked"
+        );
+        assert!(
+            reserve_waiter(&waiters, Some("client-b")).is_some(),
+            "another client can still queue behind a full share"
+        );
+        drop(held);
+        assert_eq!(waiters.load(Ordering::Relaxed), 0, "no leaked places");
+        assert_eq!(
+            CLIENT_WAITERS.lock().unwrap().len(),
+            0,
+            "no leaked per-client counts"
+        );
+        assert!(
+            reserve_waiter(&waiters, Some("client-a")).is_some(),
+            "released share is reusable"
+        );
+    }
+
+    /// A request that sent no deadline header must not wait forever: the wait
+    /// is bounded by the server's `DEFAULT_WAIT_MS`, not by the client's
+    /// cooperation.
+    #[tokio::test]
+    async fn a_deadline_less_wait_for_a_slot_is_bounded_by_the_server_default() {
+        let inflight = Arc::new(AtomicUsize::new(0));
+        let _held = try_admit(&inflight, 1).expect("first admitted");
+        let started = Instant::now();
+        let acquired = wait_for_a_slot(&inflight, 1, None, None, || true).await;
+        assert!(
+            acquired.is_none(),
+            "no slot ever frees, so the wait must end rather than hang"
+        );
+        let waited = started.elapsed();
+        assert!(
+            waited >= Duration::from_millis(DEFAULT_WAIT_MS) - Duration::from_millis(200),
+            "the server default must not shed a deadline-less waiter early: {waited:?}"
+        );
+        assert!(
+            waited < Duration::from_millis(DEFAULT_WAIT_MS) + Duration::from_secs(5),
+            "the deadline-less wait must end near the server default: {waited:?}"
         );
     }
 
