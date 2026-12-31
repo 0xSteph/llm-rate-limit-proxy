@@ -2,6 +2,41 @@
 
 Notable changes, newest first. Versions follow [semver](https://semver.org).
 
+## Unreleased
+
+### Added
+
+- **Static per-model concurrency caps.** `POST /api/settings/limits` takes
+  `model_max_inflight`, a map of model name to the number of upstream requests
+  allowed in flight at once, and a named model is gated to that number
+  independently of the adaptive governor. Validation happens before anything is
+  applied: a value of `0` is refused with HTTP 400 and
+  `model_max_inflight must be at least 1`, and the rejected update leaves the
+  stored settings unchanged.
+- Two gauges on `/metrics` for global-admission backpressure, read at scrape
+  time: `llm_rate_limit_proxy_waiters` for the requests currently waiting for a
+  `max_inflight` slot, and `llm_rate_limit_proxy_max_waiters` for the waiter cap
+- A bounded shutdown drain: on `SIGTERM` or `SIGINT` the proxy stops accepting
+  connections and drains in-flight requests and admission waiters for at most
+  `DRAIN_TIMEOUT_SECS` (default 30) before exiting anyway
+
+### Changed
+
+- **A full global cap makes a request wait instead of failing.** When
+  `max_inflight` requests are already running, a new request polls for a freed
+  slot (`ADMIT_POLL`, 250 ms) rather than being shed immediately, honouring the
+  request's deadline header, and a streaming request keeps its client alive with
+  SSE heartbeats while it waits. The wait itself is bounded: at most
+  `MAX_WAITERS` (64) requests may wait at once, any one client may hold at most
+  `MAX_WAITERS_PER_CLIENT` (16) of those places, and a request that sent no
+  deadline header is bounded server-side by `DEFAULT_WAIT_MS` (30 s).
+- The static per-model cap acts as a ceiling on the adaptive governor: while the
+  model is ungoverned the cap is exactly the configured number, and once the
+  adaptive governor has indicted it the effective cap is the smaller of the two,
+  so growth never climbs past the configured value. The governor tracks at most
+  `MAX_MODEL_ENTRIES` (500) distinct model names; names beyond that are served
+  ungoverned rather than growing the map without bound.
+
 ## 0.2.0
 
 First public release.

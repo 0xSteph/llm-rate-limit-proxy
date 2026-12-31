@@ -43,6 +43,13 @@ const ADJUST_COOLDOWN: Duration = Duration::from_secs(5);
 /// and a provider that cannot serve two at once has a problem no gate fixes.
 const MIN_LIMIT: usize = 2;
 
+/// Beyond this many distinct tracked models, new client-supplied model names
+/// are ignored rather than given an entry, mirroring how metrics caps its
+/// series at `MAX_SERIES`. Model names arrive in request bodies, so a map
+/// keyed on one grows as far as a caller cares to push it; without this cap,
+/// `admit` and `note_rebuff` hand an attacker unbounded memory growth.
+const MAX_MODEL_ENTRIES: usize = 500;
+
 /// Additive increase: a model with no rebuff for this long gets one more permit.
 /// Cutting hard and climbing back slowly is what stops a transient blip from
 /// parking a model at a cap it no longer needs.
@@ -57,8 +64,12 @@ const GROW_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 struct ModelState {
-    /// Concurrency cap; 0 means ungoverned.
+    /// Adaptive concurrency cap; 0 means ungoverned.
     limit: usize,
+    /// Configured static cap from `settings.model_max_inflight`; 0 means none.
+    /// Acts as a ceiling: the adaptive governor can never gate a model above it,
+    /// and 0 leaves the adaptive behavior exactly as it was.
+    static_cap: usize,
     /// Permits currently held — requests in flight upstream on this model.
     inflight: usize,
     /// Recent rebuffs as (when, which lane), pruned to `EVIDENCE_WINDOW`.
@@ -69,6 +80,20 @@ struct ModelState {
 }
 
 impl ModelState {
+    /// The cap actually enforced: without a static cap the adaptive limit as
+    /// before; with one, the configured cap while the adaptive governor is
+    /// ungoverned and the smaller of the two once it is engaged. 0 means
+    /// ungoverned.
+    fn effective_limit(&self) -> usize {
+        if self.static_cap == 0 {
+            self.limit
+        } else if self.limit == 0 {
+            self.static_cap
+        } else {
+            self.limit.min(self.static_cap)
+        }
+    }
+
     fn prune(&mut self, now: Instant) {
         self.rebuffs
             .retain(|(at, _)| now.duration_since(*at) < EVIDENCE_WINDOW);
@@ -105,7 +130,17 @@ impl Governor {
     /// is to back off decisively and climb back, not to guess a number.
     pub fn note_rebuff(&self, model: &str, lane: usize, now: Instant) {
         let mut models = self.models.lock().unwrap();
-        let state = models.entry(model.to_string()).or_default();
+        let state = match models.get_mut(model) {
+            Some(state) => state,
+            None => {
+                // The map is full and this model has never been tracked: ignore
+                // the rebuff rather than grow the map on client-supplied input.
+                if models.len() >= MAX_MODEL_ENTRIES {
+                    return;
+                }
+                models.entry(model.to_string()).or_default()
+            }
+        };
         state.prune(now);
         state.rebuffs.push((now, lane));
         state.last_rebuff = Some(now);
@@ -147,8 +182,31 @@ impl Governor {
         }
     }
 
+    /// Replace the configured static per-model caps.
+    ///
+    /// A settings save carries the whole map, so a model absent from the new map
+    /// loses its static cap rather than silently keeping an old one. Models the
+    /// map names get an entry even before any traffic, because `/api/pressure`
+    /// reports every statically capped model whether or not the adaptive
+    /// governor has indicted it.
+    pub fn set_static_caps(&self, caps: &HashMap<String, usize>) {
+        let mut models = self.models.lock().unwrap();
+        for (model, state) in models.iter_mut() {
+            state.static_cap = caps.get(model).copied().unwrap_or(0);
+        }
+        for (model, cap) in caps {
+            if *cap > 0 {
+                models.entry(model.clone()).or_default().static_cap = *cap;
+            }
+        }
+    }
+
     /// Current concurrency cap for `model`; 0 means ungoverned. A model that has
-    /// been quiet for `DISSOLVE_AFTER` releases its cap here.
+    /// been quiet for `DISSOLVE_AFTER` releases its adaptive cap here. A static
+    /// cap from settings is a ceiling: it is the whole cap while the adaptive
+    /// governor is ungoverned, and once adaptive pressure engages the result is
+    /// the smaller of the two, so growth never climbs past it. With no static
+    /// cap configured the adaptive behavior is unchanged.
     pub fn limit(&self, model: &str, now: Instant) -> usize {
         let mut models = self.models.lock().unwrap();
         let Some(state) = models.get_mut(model) else {
@@ -162,22 +220,24 @@ impl Governor {
             state.rebuffs.clear();
             state.last_rebuff = None;
             state.last_adjusted = None;
-            return 0;
-        }
-        // Additive increase. Without a way back up, one bad moment parks the
-        // model at a reduced cap until it dissolves entirely — throttling it for
-        // minutes on evidence that is seconds old.
-        if state.limit > 0 {
+        } else if state.limit > 0 {
+            // Additive increase. Without a way back up, one bad moment parks the
+            // model at a reduced cap until it dissolves entirely — throttling it
+            // for minutes on evidence that is seconds old.
             let since = state.last_adjusted.or(state.last_rebuff);
             if since.is_some_and(|at| now.duration_since(at) >= GROW_INTERVAL) {
                 state.limit += 1;
                 state.last_adjusted = Some(now);
             }
         }
-        state.limit
+        state.effective_limit()
     }
 
     /// Every model currently under a cap, with its cap and live concurrency.
+    ///
+    /// This includes every model with a configured static cap, whether or not
+    /// the adaptive governor ever indicted it: an operator who set a cap needs
+    /// to see the gate it creates even while it is idle.
     ///
     /// This is the operator-facing answer to "why is it slow when the keys look
     /// idle". A request gated here never reaches the rate limiter, so rate-based
@@ -196,9 +256,10 @@ impl Governor {
                     state.rebuffs.clear();
                     state.last_rebuff = None;
                 }
-                (state.limit > 0).then(|| ModelPressure {
+                let limit = state.effective_limit();
+                (limit > 0).then(|| ModelPressure {
                     model: model.clone(),
-                    limit: state.limit,
+                    limit,
                     inflight: state.inflight,
                 })
             })
@@ -222,7 +283,23 @@ impl Governor {
 pub fn admit(gov: &Arc<Governor>, model: &str, now: Instant) -> Option<ModelPermit> {
     let limit = gov.limit(model, now);
     let mut models = gov.models.lock().unwrap();
-    let state = models.entry(model.to_string()).or_default();
+    let state = match models.get_mut(model) {
+        Some(state) => state,
+        None => {
+            // The map is full and this model has never been tracked: it is
+            // ungoverned (`limit` above returned 0), so admit it without an
+            // entry rather than grow the map on client-supplied input. The
+            // permit's drop finds no entry and is a no-op, so nothing leaks
+            // either way.
+            if models.len() >= MAX_MODEL_ENTRIES {
+                return Some(ModelPermit {
+                    governor: gov.clone(),
+                    model: model.to_string(),
+                });
+            }
+            models.entry(model.to_string()).or_default()
+        }
+    };
     if limit > 0 && state.inflight >= limit {
         return None;
     }
@@ -477,5 +554,203 @@ mod tests {
             0,
             "the provider's ceiling moves with other tenants; a stale cap is wrong"
         );
+    }
+
+    /// R4-DissolveStaleLimit does not reproduce: dissolving clears a stale
+    /// adaptive limit to ungoverned, while a configured static cap still holds.
+    #[test]
+    fn dissolving_clears_the_adaptive_limit_and_keeps_a_static_cap() {
+        let g = governor();
+        let start = Instant::now();
+        g.note_rebuff("adaptive", 0, start);
+        g.note_rebuff("adaptive", 1, start);
+        g.set_static_caps(&static_caps(&[("capped", 5)]));
+        g.note_rebuff("capped", 0, start);
+        g.note_rebuff("capped", 1, start);
+        assert!(g.limit("adaptive", start) > 0);
+        assert!(g.limit("capped", start) > 0);
+
+        let quiet = start + DISSOLVE_AFTER + Duration::from_secs(1);
+        assert_eq!(
+            g.limit("adaptive", quiet),
+            0,
+            "dissolve must clear the stale adaptive cap"
+        );
+        assert_eq!(
+            g.limit("capped", quiet),
+            5,
+            "dissolve must still honour the configured static cap"
+        );
+    }
+
+    // --- Static per-model caps (S3, S4) ------------------------------------
+
+    fn static_caps(pairs: &[(&str, usize)]) -> HashMap<String, usize> {
+        pairs.iter().map(|(m, n)| (m.to_string(), *n)).collect()
+    }
+
+    /// S3: a configured static cap is enforced before any rebuff — the adaptive
+    /// governor has not indicted the model, yet the gate admits only up to the
+    /// configured number concurrently.
+    #[test]
+    fn a_static_cap_gates_admission_without_any_rebuff() {
+        let g = governor();
+        g.set_static_caps(&static_caps(&[("m", 2)]));
+        let now = Instant::now();
+        assert_eq!(g.limit("m", now), 2);
+        let _a = admit(&g, "m", now).expect("first fits under the static cap");
+        let _b = admit(&g, "m", now).expect("second fits under the static cap");
+        assert!(
+            admit(&g, "m", now).is_none(),
+            "third exceeds the static cap"
+        );
+    }
+
+    /// S3: the static cap is a ceiling. Once the adaptive governor has indicted
+    /// the model, the effective cap is the smaller of the two, so adaptive
+    /// pressure may still cut a model below the configured value.
+    #[test]
+    fn an_adaptive_cut_can_drop_below_the_static_cap() {
+        let g = governor();
+        g.set_static_caps(&static_caps(&[("m", 5)]));
+        let now = Instant::now();
+        assert_eq!(
+            g.limit("m", now),
+            5,
+            "an ungoverned model starts at the configured cap"
+        );
+        let held: Vec<_> = (0..5).filter_map(|_| admit(&g, "m", now)).collect();
+        g.note_rebuff("m", 0, now);
+        g.note_rebuff("m", 1, now);
+        assert_eq!(
+            g.limit("m", now),
+            2,
+            "adaptive pressure cuts to min(adaptive, static)"
+        );
+        drop(held);
+    }
+
+    /// S3: growth may never climb past a configured static ceiling.
+    #[test]
+    fn adaptive_growth_never_climbs_past_the_static_cap() {
+        let g = governor();
+        g.set_static_caps(&static_caps(&[("m", 5)]));
+        let mut now = Instant::now();
+        let held: Vec<_> = (0..5).filter_map(|_| admit(&g, "m", now)).collect();
+        g.note_rebuff("m", 0, now);
+        g.note_rebuff("m", 1, now);
+        drop(held);
+        assert_eq!(g.limit("m", now), 2);
+
+        let mut reached = 2;
+        for _ in 0..8 {
+            now += GROW_INTERVAL + Duration::from_secs(1);
+            reached = g.limit("m", now);
+            assert!(
+                reached <= 5,
+                "growth climbed to {reached}, past the static cap"
+            );
+        }
+        assert_eq!(reached, 5, "growth may climb back up to the configured cap");
+    }
+
+    /// S3 says the effective cap is the smaller of adaptive and static, so a
+    /// lower static cap caps an adaptive limit that was already higher.
+    #[test]
+    fn a_lower_static_cap_caps_an_engaged_adaptive_limit() {
+        let g = governor();
+        let now = Instant::now();
+        let held: Vec<_> = (0..8).map(|_| admit(&g, "m", now).unwrap()).collect();
+        g.note_rebuff("m", 0, now);
+        g.note_rebuff("m", 1, now);
+        drop(held);
+        assert_eq!(g.limit("m", now), 4);
+        g.set_static_caps(&static_caps(&[("m", 2)]));
+        assert_eq!(
+            g.limit("m", now),
+            2,
+            "the static ceiling must cap an engaged adaptive limit"
+        );
+    }
+
+    /// PRESERVE for S3: models without a configured static cap keep the exact
+    /// ungoverned behavior — 0 in the limit and admission without a cap.
+    #[test]
+    fn a_model_without_a_static_cap_keeps_the_ungoverned_behavior() {
+        let g = governor();
+        g.set_static_caps(&static_caps(&[("capped", 2)]));
+        let now = Instant::now();
+        assert_eq!(g.limit("other", now), 0);
+        let held: Vec<_> = (0..16).map(|_| admit(&g, "other", now)).collect();
+        assert!(held.iter().all(|p| p.is_some()));
+    }
+
+    /// S4: every model with a configured static cap appears in the pressure
+    /// report with its limit and live inflight count, even when the adaptive
+    /// governor never indicted it.
+    #[test]
+    fn pressured_reports_statically_capped_models_before_any_rebuff() {
+        let g = governor();
+        g.set_static_caps(&static_caps(&[("capped", 5)]));
+        let now = Instant::now();
+        assert_eq!(
+            g.pressured(now),
+            vec![ModelPressure {
+                model: "capped".into(),
+                limit: 5,
+                inflight: 0,
+            }]
+        );
+        let _two: Vec<_> = (0..2).map(|_| admit(&g, "capped", now).unwrap()).collect();
+        let reported = g.pressured(now);
+        assert_eq!(reported[0].limit, 5);
+        assert_eq!(reported[0].inflight, 2);
+    }
+
+    /// Security review: `admit` and `note_rebuff` create a map entry per
+    /// client-supplied model name, so without a cap the map grows as far as a
+    /// caller cares to push it. Past `MAX_MODEL_ENTRIES` new names are ignored
+    /// the way metrics folds its series past `MAX_SERIES`; already-tracked
+    /// models keep governing normally, and an untracked one beyond the cap is
+    /// still admitted (ungoverned) rather than refused.
+    #[test]
+    fn the_tracked_model_map_is_bounded() {
+        let g = governor();
+        let now = Instant::now();
+
+        // A model tracked before the map filled still governs normally.
+        let held: Vec<_> = (0..4).map(|_| admit(&g, "tracked", now).unwrap()).collect();
+        g.note_rebuff("tracked", 0, now);
+        g.note_rebuff("tracked", 1, now);
+        drop(held);
+        assert!(g.limit("tracked", now) > 0, "a tracked model still governs");
+
+        for i in 0..(MAX_MODEL_ENTRIES + 100) {
+            admit(&g, &format!("m{i}"), now);
+            g.note_rebuff(&format!("n{i}"), 0, now);
+        }
+        let len = g.models.lock().unwrap().len();
+        assert!(len <= MAX_MODEL_ENTRIES, "model map grew to {len}");
+
+        // An untracked model beyond the cap is admitted ungoverned, not refused.
+        assert!(
+            admit(&g, "beyond-the-cap", now).is_some(),
+            "a new model past the cap must still be served, just ungoverned"
+        );
+    }
+
+    /// A settings save replaces the whole map, so a model omitted from the new
+    /// map must lose its static cap and stop appearing in the pressure report.
+    #[test]
+    fn replacing_the_static_caps_drops_models_no_longer_configured() {
+        let g = governor();
+        let now = Instant::now();
+        g.set_static_caps(&static_caps(&[("old", 5)]));
+        assert_eq!(g.pressured(now).len(), 1);
+        g.set_static_caps(&static_caps(&[("new", 3)]));
+        let reported = g.pressured(now);
+        assert_eq!(reported.len(), 1);
+        assert_eq!(reported[0].model, "new");
+        assert_eq!(g.limit("old", now), 0);
     }
 }

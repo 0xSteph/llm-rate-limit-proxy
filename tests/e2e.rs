@@ -321,15 +321,14 @@ async fn a_rate_limited_key_is_benched_so_the_next_request_skips_it() {
         "the rebuff must be remembered pool-wide, not rediscovered every request"
     );
 }
-
-#[tokio::test]
-async fn requests_past_the_concurrency_cap_are_shed_with_retry_after() {
+/// Seed one provider with a single key and a global in-flight cap of 1, so a
+/// held request fills the proxy and every later request has to wait or shed.
+async fn server_with_one_inflight_slot(mock: &str) -> (Server, String) {
     use llm_rate_limit_proxy::auth::{hash_password, new_client_key};
     use llm_rate_limit_proxy::config::{
         Provider, ProviderKey, Role, Settings, StoredConfig, User, STORE_VERSION,
     };
 
-    let mock = support::start_slow_mock(Duration::from_secs(2)).await;
     let (client_secret, client_rec) = new_client_key("test", "admin");
     let store = StoredConfig {
         version: STORE_VERSION,
@@ -340,7 +339,7 @@ async fn requests_past_the_concurrency_cap_are_shed_with_retry_after() {
         }],
         providers: vec![Provider {
             name: "mock".into(),
-            base_url: mock.clone(),
+            base_url: mock.to_string(),
             protocol: Default::default(),
             keys: vec![ProviderKey {
                 key: "k".into(),
@@ -357,23 +356,121 @@ async fn requests_past_the_concurrency_cap_are_shed_with_retry_after() {
         },
     };
     let s = Server::start_seeded(&store, &[]).await;
+    (s, client_secret)
+}
 
-    // The first request holds the only slot for ~2s against the slow upstream.
-    let (c, url, secret) = (s.client.clone(), s.base_url.clone(), client_secret.clone());
-    let held = tokio::spawn(async move {
+/// Seed one provider with a single key, a global in-flight cap of 1, and `n`
+/// client keys, so tests that fill the whole waiter queue can spread it across
+/// identities the way real traffic would — one client alone may hold only its
+/// own share (`MAX_WAITERS_PER_CLIENT`) of the queue.
+async fn server_with_one_inflight_slot_many_clients(mock: &str, n: usize) -> (Server, Vec<String>) {
+    use llm_rate_limit_proxy::auth::{hash_password, new_client_key};
+    use llm_rate_limit_proxy::config::{
+        Provider, ProviderKey, Role, Settings, StoredConfig, User, STORE_VERSION,
+    };
+
+    let mut secrets = Vec::with_capacity(n);
+    let mut clients = Vec::with_capacity(n);
+    for i in 0..n {
+        // Distinct labels: the waiter identity is the client's label, not its
+        // secret, so same-labelled clients would share one queue share.
+        let (secret, rec) = new_client_key(&format!("client-{i}"), "admin");
+        secrets.push(secret);
+        clients.push(rec);
+    }
+    let store = StoredConfig {
+        version: STORE_VERSION,
+        users: vec![User {
+            username: "admin".into(),
+            pw_hash: hash_password("password123"),
+            role: Role::Superuser,
+        }],
+        providers: vec![Provider {
+            name: "mock".into(),
+            base_url: mock.to_string(),
+            protocol: Default::default(),
+            keys: vec![ProviderKey {
+                key: "k".into(),
+                enabled: true,
+                rpm: 40,
+                owner: "admin".into(),
+            }],
+        }],
+        clients,
+        aliases: vec![],
+        settings: Settings {
+            max_inflight: 1,
+            ..Default::default()
+        },
+    };
+    let s = Server::start_seeded(&store, &[]).await;
+    (s, secrets)
+}
+
+/// Spawn a request that holds or waits for a global slot; the response type is
+/// returned so a test can observe how it ended.
+fn spawn_chat(
+    s: &Server,
+    secret: &str,
+    body: &'static str,
+) -> tokio::task::JoinHandle<reqwest::Response> {
+    let (c, url, secret) = (s.client.clone(), s.base_url.clone(), secret.to_string());
+    tokio::spawn(async move {
         c.post(format!("{url}/v1/chat/completions"))
             .header("authorization", format!("Bearer {secret}"))
-            .body("{}")
+            .header("content-type", "application/json")
+            .body(body)
             .send()
             .await
             .unwrap()
-    });
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    })
+}
 
+/// S5: a request that arrives while the global cap is full waits for a slot
+/// instead of being shed immediately, and is served once one frees.
+#[tokio::test]
+async fn a_request_past_the_concurrency_cap_waits_for_a_slot_and_is_served() {
+    let mock = support::start_first_slow_mock(Duration::from_millis(700)).await;
+    let (s, secret) = server_with_one_inflight_slot(&mock).await;
+
+    // The first request holds the only slot for ~700ms against the slow upstream.
+    let held = spawn_chat(&s, &secret, "{}");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let waited_at = std::time::Instant::now();
+    let served = s
+        .client
+        .post(format!("{}/v1/chat/completions", s.base_url))
+        .header("authorization", format!("Bearer {secret}"))
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(served.status(), 200, "a full slot should wait, not shed");
+    assert!(
+        waited_at.elapsed() >= Duration::from_millis(250),
+        "the second request must have waited for the slot, took {:?}",
+        waited_at.elapsed()
+    );
+    assert_eq!(held.await.unwrap().status(), 200);
+}
+
+/// S5: waiting is bounded by the request deadline; a request that cannot get a
+/// slot before its deadline still sheds with the overloaded response.
+#[tokio::test]
+async fn a_waiting_request_past_its_deadline_is_shed_as_overloaded() {
+    let mock = support::start_first_slow_mock(Duration::from_secs(2)).await;
+    let (s, secret) = server_with_one_inflight_slot(&mock).await;
+
+    let held = spawn_chat(&s, &secret, "{}");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let waited_at = std::time::Instant::now();
     let shed = s
         .client
         .post(format!("{}/v1/chat/completions", s.base_url))
-        .header("authorization", format!("Bearer {client_secret}"))
+        .header("authorization", format!("Bearer {secret}"))
+        .header("x-llm-rate-limit-proxy-deadline-ms", "400")
         .body("{}")
         .send()
         .await
@@ -387,8 +484,272 @@ async fn requests_past_the_concurrency_cap_are_shed_with_retry_after() {
     );
     let body: serde_json::Value = shed.json().await.unwrap();
     assert_eq!(body["error"]["code"], "overloaded");
+    assert!(
+        waited_at.elapsed() >= Duration::from_millis(150),
+        "the request must wait until its deadline before shedding, took {:?}",
+        waited_at.elapsed()
+    );
+    held.abort();
+}
 
-    held.await.unwrap();
+/// S5: a waiter must not be shed early because the next full poll would cross
+/// its deadline — a slot that frees before the deadline serves the request.
+#[tokio::test]
+async fn a_waiter_is_served_when_the_slot_frees_before_its_deadline() {
+    let (mock, release) = support::start_gated_mock().await;
+    let (s, secret) = server_with_one_inflight_slot(&mock).await;
+
+    // Hold the only slot until the test releases it, well inside the waiter's
+    // deadline but after the poll that would otherwise shed it early.
+    let held = spawn_chat(&s, &secret, "{}");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let (c, url, sec) = (s.client.clone(), s.base_url.clone(), secret.clone());
+    let waiter = tokio::spawn(async move {
+        c.post(format!("{url}/v1/chat/completions"))
+            .header("authorization", format!("Bearer {sec}"))
+            .header("x-llm-rate-limit-proxy-deadline-ms", "1500")
+            .body("{}")
+            .send()
+            .await
+            .unwrap()
+    });
+    tokio::time::sleep(Duration::from_millis(1350)).await;
+    let _ = release.send(());
+
+    let served = waiter.await.unwrap();
+    assert_eq!(
+        served.status(),
+        200,
+        "a slot freed before the deadline must serve the waiter, not shed it early"
+    );
+    assert_eq!(held.await.unwrap().status(), 200);
+}
+
+/// S5/S6: waiters shed when their own deadline expires must hand their waiter
+/// places back, so a later request can still wait for a slot rather than being
+/// turned away as overflow.
+#[tokio::test]
+async fn expired_deadline_waiters_release_their_places() {
+    let mock = support::start_first_slow_mock(Duration::from_secs(3)).await;
+    // Enough identities to queue the whole set: one client may hold only its
+    // own share of the waiter queue.
+    let (s, secrets) = server_with_one_inflight_slot_many_clients(&mock, 8).await;
+
+    let held = spawn_chat(&s, &secrets[0], "{}");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // Fill every waiter place, each with a short deadline so they all shed.
+    let expired: Vec<_> = (0..llm_rate_limit_proxy::proxy::MAX_WAITERS)
+        .map(|i| {
+            let (c, url, sec) = (
+                s.client.clone(),
+                s.base_url.clone(),
+                secrets[i % secrets.len()].clone(),
+            );
+            tokio::spawn(async move {
+                c.post(format!("{url}/v1/chat/completions"))
+                    .header("authorization", format!("Bearer {sec}"))
+                    .header("x-llm-rate-limit-proxy-deadline-ms", "300")
+                    .body("{}")
+                    .send()
+                    .await
+                    .unwrap()
+            })
+        })
+        .collect();
+    for task in expired {
+        let r = task.await.unwrap();
+        assert_eq!(
+            r.status(),
+            503,
+            "a waiter whose deadline expires must shed as overloaded"
+        );
+        let body: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "overloaded");
+    }
+
+    // Every expired waiter's place is free again, so a fresh request can wait
+    // for the slot instead of being refused by a leaked waiter count.
+    let fresh_at = std::time::Instant::now();
+    let fresh = s
+        .client
+        .post(format!("{}/v1/chat/completions", s.base_url))
+        .header("authorization", format!("Bearer {}", secrets[0]))
+        .header("x-llm-rate-limit-proxy-deadline-ms", "5000")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        fresh.status(),
+        200,
+        "expired waiters must release their places for the next request"
+    );
+    assert!(
+        fresh_at.elapsed() >= Duration::from_millis(500),
+        "the fresh request must wait for the slot, took {:?}",
+        fresh_at.elapsed()
+    );
+    assert_eq!(held.await.unwrap().status(), 200);
+}
+
+/// S5: a streaming request waiting for a global slot keeps its client alive
+/// with SSE heartbeats, then delivers the upstream stream once a slot frees.
+#[tokio::test]
+async fn a_stream_waiting_for_a_global_slot_gets_heartbeats_and_the_body() {
+    let mock = support::start_first_slow_mock(Duration::from_millis(700)).await;
+    let (s, secret) = server_with_one_inflight_slot(&mock).await;
+
+    let held = spawn_chat(&s, &secret, "{}");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let r = s
+        .client
+        .post(format!("{}/v1/chat/completions", s.base_url))
+        .header("authorization", format!("Bearer {secret}"))
+        .header("content-type", "application/json")
+        .body(r#"{"stream":true,"model":"x","messages":[]}"#)
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["content-type"], "text/event-stream");
+    let body = r.text().await.unwrap();
+    assert!(
+        body.contains(": heartbeat"),
+        "no heartbeat while waiting for a global slot: {body}"
+    );
+    assert!(body.contains("mock"), "no upstream body in stream: {body}");
+    assert_eq!(held.await.unwrap().status(), 200);
+}
+
+/// S5: a streaming request whose deadline passes while waiting for a global
+/// slot reports `overloaded` on the already-committed stream instead of hanging.
+#[tokio::test]
+async fn a_stream_waiting_past_its_deadline_reports_overloaded() {
+    let mock = support::start_first_slow_mock(Duration::from_secs(2)).await;
+    let (s, secret) = server_with_one_inflight_slot(&mock).await;
+
+    let held = spawn_chat(&s, &secret, "{}");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let r = s
+        .client
+        .post(format!("{}/v1/chat/completions", s.base_url))
+        .header("authorization", format!("Bearer {secret}"))
+        .header("x-llm-rate-limit-proxy-deadline-ms", "400")
+        .header("content-type", "application/json")
+        .body(r#"{"stream":true,"model":"x","messages":[]}"#)
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(r.status(), 200, "the stream is already committed");
+    let body = r.text().await.unwrap();
+    assert!(
+        body.contains("\"code\":\"overloaded\""),
+        "expected an overloaded error frame on the stream: {body}"
+    );
+    held.abort();
+}
+
+/// S6: beyond `MAX_WAITERS` the overflow request is shed immediately with the
+/// overloaded response, rather than queueing behind an unbounded flood.
+#[tokio::test]
+async fn more_than_max_waiters_are_shed_immediately() {
+    let mock = support::start_first_slow_mock(Duration::from_secs(3)).await;
+    // Enough identities to queue the whole set: one client may hold only its
+    // own share of the waiter queue.
+    let (s, secrets) = server_with_one_inflight_slot_many_clients(&mock, 8).await;
+
+    let held = spawn_chat(&s, &secrets[0], "{}");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let waiters: Vec<_> = (0..llm_rate_limit_proxy::proxy::MAX_WAITERS)
+        .map(|i| spawn_chat(&s, &secrets[i % secrets.len()], "{}"))
+        .collect();
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(
+        waiters.iter().all(|w| !w.is_finished()),
+        "waiters must be queued on the full slot before the overflow arrives"
+    );
+
+    let waited_at = std::time::Instant::now();
+    let overflow = s
+        .client
+        .post(format!("{}/v1/chat/completions", s.base_url))
+        .header("authorization", format!("Bearer {}", secrets[0]))
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(overflow.status(), 503);
+    assert_eq!(overflow.headers()["retry-after"], "1");
+    let body: serde_json::Value = overflow.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "overloaded");
+    assert!(
+        waited_at.elapsed() < Duration::from_secs(1),
+        "an overflow request must shed immediately, took {:?}",
+        waited_at.elapsed()
+    );
+
+    for w in waiters {
+        w.abort();
+    }
+    held.abort();
+}
+
+/// S5: a waiting client that disappears releases its waiter place; if abandoned
+/// waiters leaked their places, the queue would fill and a later request would
+/// be shed immediately instead of waiting.
+#[tokio::test]
+async fn a_disappeared_waiting_client_releases_its_waiter_slot() {
+    let mock = support::start_first_slow_mock(Duration::from_secs(3)).await;
+    // Enough identities to queue the whole set: one client may hold only its
+    // own share of the waiter queue.
+    let (s, secrets) = server_with_one_inflight_slot_many_clients(&mock, 8).await;
+
+    let held = spawn_chat(&s, &secrets[0], "{}");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let abandoned: Vec<_> = (0..llm_rate_limit_proxy::proxy::MAX_WAITERS)
+        .map(|i| spawn_chat(&s, &secrets[i % secrets.len()], "{}"))
+        .collect();
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(
+        abandoned.iter().all(|w| !w.is_finished()),
+        "all waiters must be queued before they are abandoned"
+    );
+    for w in &abandoned {
+        w.abort();
+    }
+    for w in abandoned {
+        let _ = w.await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let fresh_at = std::time::Instant::now();
+    let fresh = s
+        .client
+        .post(format!("{}/v1/chat/completions", s.base_url))
+        .header("authorization", format!("Bearer {}", secrets[0]))
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        fresh.status(),
+        200,
+        "a request after vanished waiters must be able to wait, not be shed"
+    );
+    assert!(
+        fresh_at.elapsed() >= Duration::from_millis(500),
+        "the fresh request must wait for the slot, took {:?}",
+        fresh_at.elapsed()
+    );
+    assert_eq!(held.await.unwrap().status(), 200);
 }
 
 #[tokio::test]
@@ -1420,11 +1781,19 @@ async fn prometheus_can_scrape_metrics_with_credentials() {
         .await
         .unwrap();
     assert_eq!(good.status(), 200);
-    assert!(good
-        .text()
-        .await
-        .unwrap()
-        .contains("llm_rate_limit_proxy_requests_total"));
+    let text = good.text().await.unwrap();
+    assert!(text.contains("llm_rate_limit_proxy_requests_total"));
+    assert!(
+        text.contains("llm_rate_limit_proxy_waiters 0"),
+        "waiter gauge missing: {text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "llm_rate_limit_proxy_max_waiters {}",
+            llm_rate_limit_proxy::proxy::MAX_WAITERS
+        )),
+        "waiter cap gauge missing: {text}"
+    );
 
     let wrong = anon
         .get(format!("{}/metrics", s.base_url))
@@ -1650,6 +2019,207 @@ async fn an_unparseable_allow_rule_is_refused() {
         view["settings"]["allow_from"],
         serde_json::json!(["192.168.1.239", "100.64.0.0/10"]),
         "the good list must have been stored, and the bad one must not"
+    );
+}
+
+// --- Static per-model concurrency caps --------------------------------------
+
+/// S1/S2: the static per-model caps are settable through the limits API and
+/// come back from the operator view, so a save is observable rather than a
+/// silently ignored field.
+#[tokio::test]
+async fn model_max_inflight_round_trips_through_the_limits_api() {
+    let mock = support::start_mock_upstream().await;
+    let s = Server::start().await;
+    s.complete_wizard("admin", "password123", "mock", &mock, "k1")
+        .await;
+    s.login("admin", "password123").await;
+
+    let r = settings_post(
+        &s,
+        "/api/settings/limits",
+        serde_json::json!({"model_max_inflight": {"qwen4-35b-a3b": 5, "glm5.3-flash": 7}}),
+    )
+    .await;
+    assert_eq!(r.status(), 200);
+
+    let view: serde_json::Value = s.get("/api/settings").await.json().await.unwrap();
+    assert_eq!(
+        view["settings"]["model_max_inflight"],
+        serde_json::json!({"qwen4-35b-a3b": 5, "glm5.3-flash": 7}),
+        "the configured caps must be stored and visible to the operator"
+    );
+}
+
+/// S2: zero is not a concurrency cap, and the rejection must name the field and
+/// leave every other part of the same update unwritten.
+#[tokio::test]
+async fn a_zero_model_cap_is_rejected_without_writing_any_of_the_update() {
+    let mock = support::start_mock_upstream().await;
+    let s = Server::start().await;
+    s.complete_wizard("admin", "password123", "mock", &mock, "k1")
+        .await;
+    s.login("admin", "password123").await;
+
+    let ok = settings_post(
+        &s,
+        "/api/settings/limits",
+        serde_json::json!({"max_inflight": 42, "model_max_inflight": {"qwen4-35b-a3b": 5}}),
+    )
+    .await;
+    assert_eq!(ok.status(), 200);
+
+    let bad = settings_post(
+        &s,
+        "/api/settings/limits",
+        serde_json::json!({
+            "max_inflight": 7,
+            "model_max_inflight": {"qwen4-35b-a3b": 6, "glm5.3-flash": 0}
+        }),
+    )
+    .await;
+    assert_eq!(bad.status(), 400);
+    let body: serde_json::Value = bad.json().await.unwrap();
+    assert_eq!(
+        body["error"]["message"],
+        "model_max_inflight must be at least 1"
+    );
+
+    let view: serde_json::Value = s.get("/api/settings").await.json().await.unwrap();
+    assert_eq!(
+        view["settings"]["max_inflight"], 42,
+        "a rejected update must not apply its other fields"
+    );
+    assert_eq!(
+        view["settings"]["model_max_inflight"],
+        serde_json::json!({"qwen4-35b-a3b": 5}),
+        "a rejected update must not write any of the map"
+    );
+}
+
+/// S2/S4: applying a cap through the API reaches the live governor at once,
+/// without a restart, and the pressure report lists it before any rebuff.
+#[tokio::test]
+async fn a_model_cap_set_through_the_api_shows_up_in_pressure_immediately() {
+    let mock = support::start_mock_upstream().await;
+    let s = Server::start().await;
+    s.complete_wizard("admin", "password123", "mock", &mock, "k1")
+        .await;
+    s.login("admin", "password123").await;
+
+    let r = settings_post(
+        &s,
+        "/api/settings/limits",
+        serde_json::json!({"model_max_inflight": {"api-capped": 2}}),
+    )
+    .await;
+    assert_eq!(r.status(), 200);
+
+    let body: serde_json::Value = s.get("/api/pressure").await.json().await.unwrap();
+    let pressured = body["pressured"].as_array().unwrap();
+    let entry = pressured
+        .iter()
+        .find(|p| p["model"] == "api-capped")
+        .unwrap_or_else(|| panic!("a configured cap must be reported: {body}"));
+    assert_eq!(entry["limit"], 2);
+    assert_eq!(entry["inflight"], 0);
+}
+
+/// S1/S4: a cap saved in the config store reaches the governor at boot, and
+/// `/api/pressure` reports it even though the adaptive governor never indicted
+/// the model.
+#[tokio::test]
+async fn a_statically_capped_model_from_the_store_is_reported_in_pressure() {
+    use llm_rate_limit_proxy::auth::{hash_password, new_client_key};
+    use llm_rate_limit_proxy::config::{
+        Provider, ProviderKey, Role, Settings, StoredConfig, User, STORE_VERSION,
+    };
+
+    let mock = support::start_mock_upstream().await;
+    let (_client_secret, client_rec) = new_client_key("test", "admin");
+    let store = StoredConfig {
+        version: STORE_VERSION,
+        users: vec![User {
+            username: "admin".into(),
+            pw_hash: hash_password("password123"),
+            role: Role::Superuser,
+        }],
+        providers: vec![Provider {
+            name: "mock".into(),
+            base_url: mock.clone(),
+            protocol: Default::default(),
+            keys: vec![ProviderKey {
+                key: "k".into(),
+                enabled: true,
+                rpm: 40,
+                owner: "admin".into(),
+            }],
+        }],
+        clients: vec![client_rec],
+        aliases: vec![],
+        settings: Settings {
+            model_max_inflight: [("capped-model".to_string(), 3usize)].into_iter().collect(),
+            ..Default::default()
+        },
+    };
+    let s = Server::start_seeded(&store, &[]).await;
+    s.login("admin", "password123").await;
+
+    let body: serde_json::Value = s.get("/api/pressure").await.json().await.unwrap();
+    let pressured = body["pressured"].as_array().unwrap();
+    let entry = pressured
+        .iter()
+        .find(|p| p["model"] == "capped-model")
+        .unwrap_or_else(|| panic!("a configured cap must be reported at boot: {body}"));
+    assert_eq!(entry["limit"], 3);
+    assert_eq!(entry["inflight"], 0);
+}
+
+/// S1/S3: a model named in `model_max_inflight` is held to that many concurrent
+/// upstream requests by the gate itself, not only by the adaptive governor.
+#[tokio::test]
+async fn a_static_model_cap_holds_concurrent_requests_to_the_limit() {
+    let (mock, peak) = support::start_concurrency_mock(Duration::from_millis(400)).await;
+    let s = Server::start().await;
+    let key = s
+        .complete_wizard_get_key("admin", "password123", "mock", &mock, "k1")
+        .await;
+    s.login("admin", "password123").await;
+
+    let set = settings_post(
+        &s,
+        "/api/settings/limits",
+        serde_json::json!({"model_max_inflight": {"gated": 2}}),
+    )
+    .await;
+    assert_eq!(set.status(), 200);
+
+    let mut tasks = Vec::new();
+    for _ in 0..4 {
+        let (c, url, secret) = (s.client.clone(), s.base_url.clone(), key.clone());
+        tasks.push(tokio::spawn(async move {
+            c.post(format!("{url}/v1/chat/completions"))
+                .header("authorization", format!("Bearer {secret}"))
+                .header("content-type", "application/json")
+                .body(r#"{"model":"gated","messages":[]}"#)
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+        }));
+    }
+    for t in tasks {
+        assert_eq!(
+            t.await.unwrap(),
+            200,
+            "every gated request must still be served"
+        );
+    }
+    let seen = peak.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        seen <= 2,
+        "mock saw {seen} concurrent requests, above the configured cap of 2"
     );
 }
 

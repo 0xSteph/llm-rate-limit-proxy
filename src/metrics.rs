@@ -226,8 +226,10 @@ impl Metrics {
         self.requests.lock().unwrap().values().sum()
     }
 
-    /// Prometheus exposition for scrapers.
-    pub fn render(&self) -> String {
+    /// Prometheus exposition for scrapers. `waiters` is the live number of
+    /// requests queued for a global admission slot, read by the caller at scrape
+    /// time so this rendering stays a pure function of its inputs.
+    pub fn render(&self, waiters: usize) -> String {
         let mut out = String::new();
         out.push_str(
             "# HELP llm_rate_limit_proxy_requests_total Requests by client/model/status.\n",
@@ -364,6 +366,19 @@ impl Metrics {
         out.push_str(&format!(
             "llm_rate_limit_proxy_active_requests {}\n",
             self.active.load(Ordering::Relaxed)
+        ));
+        out.push_str(
+            "# HELP llm_rate_limit_proxy_waiters Requests waiting for a global admission slot.\n",
+        );
+        out.push_str("# TYPE llm_rate_limit_proxy_waiters gauge\n");
+        out.push_str(&format!("llm_rate_limit_proxy_waiters {waiters}\n"));
+        out.push_str(
+            "# HELP llm_rate_limit_proxy_max_waiters Configured cap on requests waiting for a global admission slot.\n",
+        );
+        out.push_str("# TYPE llm_rate_limit_proxy_max_waiters gauge\n");
+        out.push_str(&format!(
+            "llm_rate_limit_proxy_max_waiters {}\n",
+            crate::proxy::MAX_WAITERS
         ));
         out
     }
@@ -571,13 +586,40 @@ mod tests {
         m.record_request("alice", "gpt", "200");
         m.record_request("alice", "gpt", "200");
         m.record_request("alice", "gpt", "429");
-        let out = m.render();
+        let out = m.render(0);
         assert!(out.contains(
             r#"llm_rate_limit_proxy_requests_total{client="alice",model="gpt",status="200"} 2"#
         ));
         assert!(out.contains(
             r#"llm_rate_limit_proxy_requests_total{client="alice",model="gpt",status="429"} 1"#
         ));
+    }
+
+    /// Global-admission waiters must be observable at scrape time, alongside the
+    /// cap they are bounded by.
+    #[test]
+    fn render_exposes_waiters_and_the_waiter_cap() {
+        let m = Metrics::default();
+        let out = m.render(7);
+        assert!(
+            out.contains("# TYPE llm_rate_limit_proxy_waiters gauge"),
+            "missing waiters gauge: {out}"
+        );
+        assert!(
+            out.contains("\nllm_rate_limit_proxy_waiters 7\n"),
+            "missing live queued count: {out}"
+        );
+        assert!(
+            out.contains("# TYPE llm_rate_limit_proxy_max_waiters gauge"),
+            "missing max waiters gauge: {out}"
+        );
+        assert!(
+            out.contains(&format!(
+                "\nllm_rate_limit_proxy_max_waiters {}\n",
+                crate::proxy::MAX_WAITERS
+            )),
+            "missing waiter cap: {out}"
+        );
     }
 
     #[test]
@@ -588,9 +630,9 @@ mod tests {
         let m = Metrics::default();
         m.record_request("x", "evil\"\nmodel", "200");
         assert!(
-            m.render().contains(r#"model="evilmodel""#),
+            m.render(0).contains(r#"model="evilmodel""#),
             "got: {}",
-            m.render()
+            m.render(0)
         );
     }
 
@@ -601,12 +643,12 @@ mod tests {
             m.record_request("c", &format!("model-{i}"), "200");
         }
         let series = m
-            .render()
+            .render(0)
             .lines()
             .filter(|l| l.starts_with("llm_rate_limit_proxy_requests_total{"))
             .count();
         assert!(series <= MAX_SERIES + 1, "series not capped: {series}");
-        assert!(m.render().contains(r#"model="other""#));
+        assert!(m.render(0).contains(r#"model="other""#));
     }
 
     /// The model label comes straight out of a client's request body, so every
